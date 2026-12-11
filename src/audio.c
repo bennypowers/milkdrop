@@ -537,22 +537,24 @@ static void *capture_thread(void *user_data)
     connect_stream(cap);
     cap->running = true;
 
-    pw_thread_loop_unlock(cap->loop);
-
     /* Run until told to stop.
+     *
+     * Locking contract: pw_thread_loop_wait() and timed_wait() must be
+     * called with the loop locked; they release it while waiting and
+     * return holding it. Calling them unlocked corrupts the loop state
+     * and aborts in spa's poll bookkeeping at teardown, so we stay locked
+     * across the whole loop.
      *
      * Sink-follow: when the targeted sink disappears (unplug, profile
      * switch) the stream goes to ERROR/UNCONNECTED and the registry drops
      * the global. We rebuild the stream against whatever sink now looks
-     * busiest. Playback also migrating to a different sink while this one
-     * keeps working is caught by the retarget check below. Retries are
-     * paced at ~1 Hz so a sink-less system does not spin. */
+     * busiest. Playback migrating to a different sink while this one keeps
+     * working is caught by the retarget check. Retries are paced at ~1 Hz
+     * so a sink-less system does not spin. */
     double next_retry = 0.0;
 
     while (!atomic_load_explicit(&cap->quit, memory_order_relaxed)) {
         pw_thread_loop_wait(cap->loop);
-
-        pw_thread_loop_lock(cap->loop);
 
         enum pw_stream_state state = cap->stream
             ? pw_stream_get_state(cap->stream, NULL)
@@ -570,28 +572,20 @@ static void *capture_thread(void *user_data)
             retarget = best && best->id != cap->target_sink_id;
         }
 
-        if (!broken && !retarget) {
-            pw_thread_loop_unlock(cap->loop);
+        if (!broken && !retarget)
             continue;
-        }
 
         double now = monotonic_seconds();
-        if (now < next_retry) {
-            pw_thread_loop_unlock(cap->loop);
+        if (now < next_retry)
             continue;
-        }
         next_retry = now + 1.0;
 
         /* Let the registry deliver pending removal/addition events before
          * re-picking a target. */
-        pw_thread_loop_unlock(cap->loop);
         pw_thread_loop_timed_wait(cap->loop, 0);
-        pw_thread_loop_lock(cap->loop);
 
-        if (atomic_load_explicit(&cap->quit, memory_order_relaxed)) {
-            pw_thread_loop_unlock(cap->loop);
+        if (atomic_load_explicit(&cap->quit, memory_order_relaxed))
             break;
-        }
 
         if (broken)
             log_info("audio: stream broken, reconnecting");
@@ -600,11 +594,8 @@ static void *capture_thread(void *user_data)
 
         destroy_stream(cap);
         connect_stream(cap);
-
-        pw_thread_loop_unlock(cap->loop);
     }
 
-    pw_thread_loop_lock(cap->loop);
     cap->running = false;
     destroy_stream(cap);
     if (cap->registry) {

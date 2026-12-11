@@ -284,14 +284,13 @@ bool egl_window_init(egl_window *win,
         return false;
     }
 
-    const EGLint surface_attributes[] = {
-        EGL_RENDER_BUFFER, EGL_SINGLE_BUFFER,
-        EGL_NONE,
-    };
-
+    /* No EGL_RENDER_BUFFER attribute: the default (back buffer with driver
+     * implicit buffering) gives the compositor a queue of buffers to work
+     * with. Explicitly requesting EGL_SINGLE_BUFFER exposes each buffer the
+     * moment it is drawn, which shows up as jitter/tearing on Wayland. */
     win->egl_surface = eglCreateWindowSurface(egl_display, win->egl_config,
                                               (EGLNativeWindowType)win->egl_window,
-                                              surface_attributes);
+                                              NULL);
     if (win->egl_surface == EGL_NO_SURFACE) {
         log_error("eglCreateWindowSurface failed");
         return false;

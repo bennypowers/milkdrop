@@ -111,6 +111,13 @@ typedef unsigned char GLubyte;
 #define GL_STATIC_DRAW            0x88E4
 #define GL_DYNAMIC_DRAW           0x88E8
 
+/* Shader object. */
+#define GL_VERTEX_SHADER          0x8B31
+#define GL_FRAGMENT_SHADER        0x8B30
+#define GL_COMPILE_STATUS         0x8B81
+#define GL_LINK_STATUS            0x8B82
+#define GL_INFO_LOG_LENGTH        0x8B84
+
 /* The resolver signature projectM expects. Declared locally so this file
  * stays independent of the projectM headers. */
 typedef void *(*gl_load_proc_fn)(const char *name, void *user_data);
@@ -155,6 +162,26 @@ typedef const char *(*PFN_glGetStringi)(GLenum, GLuint);
 typedef void (*PFN_glGetIntegerv)(GLenum, GLint *);
 typedef void (*PFN_glFinish)(void);
 
+typedef void (*PFN_glGenVertexArrays)(GLsizei, GLuint *);
+typedef void (*PFN_glBindVertexArray)(GLuint);
+typedef void (*PFN_glDeleteVertexArrays)(GLsizei, const GLuint *);
+typedef GLuint (*PFN_glCreateShader)(GLenum);
+typedef void (*PFN_glShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *);
+typedef void (*PFN_glCompileShader)(GLuint);
+typedef void (*PFN_glGetShaderiv)(GLuint, GLenum, GLint *);
+typedef void (*PFN_glGetShaderInfoLog)(GLuint, GLsizei, GLsizei *, GLchar *);
+typedef void (*PFN_glDeleteShader)(GLuint);
+typedef GLuint (*PFN_glCreateProgram)(void);
+typedef void (*PFN_glAttachShader)(GLuint, GLuint);
+typedef void (*PFN_glBindAttribLocation)(GLuint, GLuint, const GLchar *);
+typedef void (*PFN_glLinkProgram)(GLuint);
+typedef void (*PFN_glGetProgramiv)(GLuint, GLenum, GLint *);
+typedef void (*PFN_glGetProgramInfoLog)(GLuint, GLsizei, GLsizei *, GLchar *);
+typedef void (*PFN_glUseProgram)(GLuint);
+typedef void (*PFN_glDeleteProgram)(GLuint);
+typedef GLint (*PFN_glGetUniformLocation)(GLuint, const GLchar *);
+typedef void (*PFN_glUniform1i)(GLint, GLint);
+
 /* Populated by gl_load_app_functions(). */
 extern PFN_glGenFramebuffers p_glGenFramebuffers;
 extern PFN_glBindFramebuffer p_glBindFramebuffer;
@@ -183,6 +210,25 @@ extern PFN_glGetError p_glGetError;
 extern PFN_glGetStringi p_glGetStringi;
 extern PFN_glGetIntegerv p_glGetIntegerv;
 extern PFN_glFinish p_glFinish;
+extern PFN_glGenVertexArrays p_glGenVertexArrays;
+extern PFN_glBindVertexArray p_glBindVertexArray;
+extern PFN_glDeleteVertexArrays p_glDeleteVertexArrays;
+extern PFN_glCreateShader p_glCreateShader;
+extern PFN_glShaderSource p_glShaderSource;
+extern PFN_glCompileShader p_glCompileShader;
+extern PFN_glGetShaderiv p_glGetShaderiv;
+extern PFN_glGetShaderInfoLog p_glGetShaderInfoLog;
+extern PFN_glDeleteShader p_glDeleteShader;
+extern PFN_glCreateProgram p_glCreateProgram;
+extern PFN_glAttachShader p_glAttachShader;
+extern PFN_glBindAttribLocation p_glBindAttribLocation;
+extern PFN_glLinkProgram p_glLinkProgram;
+extern PFN_glGetProgramiv p_glGetProgramiv;
+extern PFN_glGetProgramInfoLog p_glGetProgramInfoLog;
+extern PFN_glUseProgram p_glUseProgram;
+extern PFN_glDeleteProgram p_glDeleteProgram;
+extern PFN_glGetUniformLocation p_glGetUniformLocation;
+extern PFN_glUniform1i p_glUniform1i;
 
 /* True when the loaded context advertises the given extension. */
 bool gl_has_extension(const char *name);

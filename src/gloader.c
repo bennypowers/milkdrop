@@ -96,6 +96,25 @@ PFN_glGetError p_glGetError;
 PFN_glGetStringi p_glGetStringi;
 PFN_glGetIntegerv p_glGetIntegerv;
 PFN_glFinish p_glFinish;
+PFN_glGenVertexArrays p_glGenVertexArrays;
+PFN_glBindVertexArray p_glBindVertexArray;
+PFN_glDeleteVertexArrays p_glDeleteVertexArrays;
+PFN_glCreateShader p_glCreateShader;
+PFN_glShaderSource p_glShaderSource;
+PFN_glCompileShader p_glCompileShader;
+PFN_glGetShaderiv p_glGetShaderiv;
+PFN_glGetShaderInfoLog p_glGetShaderInfoLog;
+PFN_glDeleteShader p_glDeleteShader;
+PFN_glCreateProgram p_glCreateProgram;
+PFN_glAttachShader p_glAttachShader;
+PFN_glBindAttribLocation p_glBindAttribLocation;
+PFN_glLinkProgram p_glLinkProgram;
+PFN_glGetProgramiv p_glGetProgramiv;
+PFN_glGetProgramInfoLog p_glGetProgramInfoLog;
+PFN_glUseProgram p_glUseProgram;
+PFN_glDeleteProgram p_glDeleteProgram;
+PFN_glGetUniformLocation p_glGetUniformLocation;
+PFN_glUniform1i p_glUniform1i;
 
 bool gl_load_app_functions(void)
 {
@@ -132,6 +151,29 @@ bool gl_load_app_functions(void)
     LOAD_OPTIONAL(p_glGetStringi, PFN_glGetStringi, "glGetStringi");
     LOAD_OPTIONAL(p_glGetIntegerv, PFN_glGetIntegerv, "glGetIntegerv");
     LOAD_OPTIONAL(p_glFinish, PFN_glFinish, "glFinish");
+
+    /* Shader path for the blit. GLES core profiles refuse to draw without a
+     * program bound, so these are required, not optional. */
+    LOAD(p_glCreateShader, PFN_glCreateShader, "glCreateShader");
+    LOAD(p_glShaderSource, PFN_glShaderSource, "glShaderSource");
+    LOAD(p_glCompileShader, PFN_glCompileShader, "glCompileShader");
+    LOAD(p_glGetShaderiv, PFN_glGetShaderiv, "glGetShaderiv");
+    LOAD(p_glCreateProgram, PFN_glCreateProgram, "glCreateProgram");
+    LOAD(p_glAttachShader, PFN_glAttachShader, "glAttachShader");
+    LOAD(p_glLinkProgram, PFN_glLinkProgram, "glLinkProgram");
+    LOAD(p_glGetProgramiv, PFN_glGetProgramiv, "glGetProgramiv");
+    LOAD(p_glUseProgram, PFN_glUseProgram, "glUseProgram");
+    LOAD(p_glGetUniformLocation, PFN_glGetUniformLocation, "glGetUniformLocation");
+    LOAD(p_glUniform1i, PFN_glUniform1i, "glUniform1i");
+
+    LOAD_OPTIONAL(p_glGetShaderInfoLog, PFN_glGetShaderInfoLog, "glGetShaderInfoLog");
+    LOAD_OPTIONAL(p_glGetProgramInfoLog, PFN_glGetProgramInfoLog, "glGetProgramInfoLog");
+    LOAD_OPTIONAL(p_glDeleteShader, PFN_glDeleteShader, "glDeleteShader");
+    LOAD_OPTIONAL(p_glDeleteProgram, PFN_glDeleteProgram, "glDeleteProgram");
+    LOAD_OPTIONAL(p_glBindAttribLocation, PFN_glBindAttribLocation, "glBindAttribLocation");
+    LOAD_OPTIONAL(p_glGenVertexArrays, PFN_glGenVertexArrays, "glGenVertexArrays");
+    LOAD_OPTIONAL(p_glBindVertexArray, PFN_glBindVertexArray, "glBindVertexArray");
+    LOAD_OPTIONAL(p_glDeleteVertexArrays, PFN_glDeleteVertexArrays, "glDeleteVertexArrays");
 
     return true;
 }

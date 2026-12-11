@@ -56,11 +56,20 @@ typedef struct {
     GLuint blit_fbo;
     GLuint blit_texture;
     GLuint blit_vbo;
+    GLuint blit_vao;
+    GLuint blit_program;
+    GLint blit_tex_loc;
     bool has_vbo;
 
-    /* projectM's render target size, from projectm_get_mesh_size(). */
+    /* projectM's output texture size (== the window size we set). NOT the
+     * mesh size: the mesh is the warp grid resolution, capped at 300 inside
+     * projectM; the rendered image is viewport-sized. */
     size_t render_width;
     size_t render_height;
+
+    /* Set once the user adjusts the mesh with the arrow keys; stops
+     * apply_reshape from overriding their choice on every resize. */
+    bool user_mesh_adjusted;
 
     /* Timing. */
     double start_time;
@@ -254,16 +263,20 @@ static void handle_key(app *a, uint32_t key, uint32_t state)
     case XKB_KEY_Left: {
         size_t w = 0, h = 0;
         projectm_get_mesh_size(a->projectm, &w, &h);
-        if (w > 16)
+        if (w > 16) {
             projectm_set_mesh_size(a->projectm, w - 16, h);
+            a->user_mesh_adjusted = true;
+        }
         log_info("mesh size: %zux%zu", w - 16, h);
         break;
     }
     case XKB_KEY_Right: {
         size_t w = 0, h = 0;
         projectm_get_mesh_size(a->projectm, &w, &h);
-        if (w < 512)
+        if (w < 512) {
             projectm_set_mesh_size(a->projectm, w + 16, h);
+            a->user_mesh_adjusted = true;
+        }
         log_info("mesh size: %zux%zu", w + 16, h);
         break;
     }
@@ -572,12 +585,59 @@ static void load_current_preset(app *a)
 /* ------------------------------------------------------------------------ */
 
 /* A single fullscreen triangle. Two triangles would need an index buffer or
- * a seam-prone quad; one triangle covering the viewport avoids both. */
+ * a seam-prone quad; one triangle covering the viewport avoids both. The
+ * texture coordinates are derived in the shader from the clip-space
+ * position, so only positions live in the vertex buffer. */
 static const float k_triangle[] = {
-     0.0f,  0.0f,
-     2.0f,  0.0f,
-     0.0f,  2.0f,
+    -1.0f, -1.0f,
+     3.0f, -1.0f,
+    -1.0f,  3.0f,
 };
+
+static const char k_blit_vs[] =
+    "#version 300 es\n"
+    "in vec2 a_pos;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    v_uv = a_pos * 0.5 + 0.5;\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "}\n";
+
+static const char k_blit_fs[] =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "in vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "out vec4 o_color;\n"
+    "void main() {\n"
+    "    o_color = texture(u_tex, v_uv);\n"
+    "}\n";
+
+/* Compile one shader stage; returns 0 on failure with the log dumped. */
+static GLuint compile_stage(GLenum type, const char *src)
+{
+    GLuint sh = p_glCreateShader(type);
+    if (!sh)
+        return 0;
+
+    p_glShaderSource(sh, 1, &src, NULL);
+    p_glCompileShader(sh);
+
+    GLint ok = GL_FALSE;
+    p_glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        if (p_glGetShaderInfoLog) {
+            char log[1024];
+            GLint len = 0;
+            p_glGetShaderInfoLog(sh, sizeof(log), &len, log);
+            log_error("blit shader compile failed: %.*s", (int)len, log);
+        }
+        if (p_glDeleteShader)
+            p_glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
 
 static bool setup_blit(app *a)
 {
@@ -625,21 +685,69 @@ static bool setup_blit(app *a)
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    /* The fullscreen triangle lives in a VBO when the driver offers one.
-     * Without it the blit cannot draw. */
+    /* Shader program. GLES core profiles reject draws with no program bound,
+     * so this is not optional: without it the window stays black. */
+    GLuint vs = compile_stage(GL_VERTEX_SHADER, k_blit_vs);
+    GLuint fs = compile_stage(GL_FRAGMENT_SHADER, k_blit_fs);
+    if (!vs || !fs) {
+        if (vs && p_glDeleteShader) p_glDeleteShader(vs);
+        if (fs && p_glDeleteShader) p_glDeleteShader(fs);
+        log_error("blit: shader compilation failed");
+        return false;
+    }
+
+    a->blit_program = p_glCreateProgram();
+    if (!a->blit_program) {
+        log_error("blit: glCreateProgram failed");
+        return false;
+    }
+
+    if (p_glBindAttribLocation)
+        p_glBindAttribLocation(a->blit_program, 0, "a_pos");
+    p_glAttachShader(a->blit_program, vs);
+    p_glAttachShader(a->blit_program, fs);
+    p_glLinkProgram(a->blit_program);
+
+    GLint linked = GL_FALSE;
+    p_glGetProgramiv(a->blit_program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        if (p_glGetProgramInfoLog) {
+            char log[1024];
+            GLint len = 0;
+            p_glGetProgramInfoLog(a->blit_program, sizeof(log), &len, log);
+            log_error("blit program link failed: %.*s", (int)len, log);
+        }
+        return false;
+    }
+
+    if (p_glDeleteShader) {
+        p_glDeleteShader(vs);
+        p_glDeleteShader(fs);
+    }
+
+    a->blit_tex_loc = p_glGetUniformLocation(a->blit_program, "u_tex");
+
+    /* The fullscreen triangle lives in a VBO + VAO when the driver offers
+     * them. GLES core profiles require a bound VAO for attribute state. */
     if (p_glGenBuffers && p_glBindBuffer && p_glBufferData
-        && p_glEnableVertexAttribArray && p_glVertexAttribPointer) {
+        && p_glEnableVertexAttribArray && p_glVertexAttribPointer
+        && p_glGenVertexArrays && p_glBindVertexArray) {
         p_glGenBuffers(1, &a->blit_vbo);
-        if (a->blit_vbo) {
+        p_glGenVertexArrays(1, &a->blit_vao);
+        if (a->blit_vbo && a->blit_vao) {
+            p_glBindVertexArray(a->blit_vao);
             p_glBindBuffer(GL_ARRAY_BUFFER, a->blit_vbo);
             p_glBufferData(GL_ARRAY_BUFFER, sizeof(k_triangle), k_triangle,
                            GL_STATIC_DRAW);
+            p_glEnableVertexAttribArray(0);
+            p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+            p_glBindVertexArray(0);
             a->has_vbo = true;
         }
     }
 
-    log_debug("blit: fbo=%u texture=%u vbo=%d",
-              a->blit_fbo, a->blit_texture, (int)a->has_vbo);
+    log_debug("blit: fbo=%u texture=%u program=%u vao=%d",
+              a->blit_fbo, a->blit_texture, a->blit_program, (int)a->has_vbo);
     return true;
 }
 
@@ -651,10 +759,16 @@ static void free_blit(app *a)
         p_glDeleteTextures(1, &a->blit_texture);
     if (p_glDeleteBuffers && a->blit_vbo)
         p_glDeleteBuffers(1, &a->blit_vbo);
+    if (p_glDeleteVertexArrays && a->blit_vao)
+        p_glDeleteVertexArrays(1, &a->blit_vao);
+    if (p_glDeleteProgram && a->blit_program)
+        p_glDeleteProgram(a->blit_program);
 
     a->blit_fbo = 0;
     a->blit_texture = 0;
     a->blit_vbo = 0;
+    a->blit_vao = 0;
+    a->blit_program = 0;
 }
 
 /* Bind projectM's rendered texture and draw it to the window, applying the
@@ -712,16 +826,21 @@ static void blit_to_window(app *a)
     p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     p_glClear(GL_COLOR_BUFFER_BIT);
 
-    p_glBindTexture(GL_TEXTURE_2D, a->blit_texture);
+    if (!a->has_vbo || !a->blit_program)
+        return;
 
-    if (a->has_vbo) {
-        p_glBindBuffer(GL_ARRAY_BUFFER, a->blit_vbo);
-        if (p_glEnableVertexAttribArray)
-            p_glEnableVertexAttribArray(0);
-        if (p_glVertexAttribPointer)
-            p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
-        p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 3);
-    }
+    /* Draw through the shader program: GLES core profiles refuse draws with
+     * no program bound, which would otherwise leave the window black. */
+    p_glUseProgram(a->blit_program);
+    p_glBindTexture(GL_TEXTURE_2D, a->blit_texture);
+    if (a->blit_tex_loc >= 0)
+        p_glUniform1i(a->blit_tex_loc, 0);
+
+    if (p_glBindVertexArray)
+        p_glBindVertexArray(a->blit_vao);
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 3);
+    if (p_glBindVertexArray)
+        p_glBindVertexArray(0);
 }
 /* ------------------------------------------------------------------------ */
 /* Audio feeding                                                             */
@@ -752,12 +871,13 @@ static void feed_audio(app *a)
 /* Render                                                                    */
 /* ------------------------------------------------------------------------ */
 
-/* Attach projectM's freshly rendered image to our blit texture and rebind
- * the FBO we will render into next frame. */
+/* Reallocate the blit texture to match projectM's output size, which is the
+ * window size we set (not the mesh size — that is the warp grid). MilkDrop
+ * presets and window resizes change it, so this runs every frame. */
 static void update_blit_texture(app *a)
 {
     size_t tex_w = 0, tex_h = 0;
-    projectm_get_mesh_size(a->projectm, &tex_w, &tex_h);
+    projectm_get_window_size(a->projectm, &tex_w, &tex_h);
 
     if (tex_w == 0 || tex_h == 0)
         return;
@@ -766,9 +886,6 @@ static void update_blit_texture(app *a)
         a->render_width = tex_w;
         a->render_height = tex_h;
 
-        /* (Re)allocate the texture to match projectM's mesh. MilkDrop
-         * presets can change the mesh size at runtime, so this is not a
-         * one-time setup. */
         p_glBindTexture(GL_TEXTURE_2D, a->blit_texture);
         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
                        (GLsizei)tex_w, (GLsizei)tex_h, 0,
@@ -788,9 +905,15 @@ static void render_frame(app *a)
 
     /* 3. Render projectM into our FBO, which owns blit_texture as its color
      *    attachment. Keeping the render target ours is what buys letterboxing
-     *    and integer scaling in the blit pass. */
+     *    and integer scaling in the blit pass.
+     *
+     *    Unbind the texture first: blit_texture is attached to blit_fbo, and
+     *    leaving it bound to the active texture unit while projectM renders
+     *    into that FBO is a read/write feedback loop (GL_INVALID_OPERATION
+     *    on strict drivers, garbage on lenient ones). */
     update_blit_texture(a);
 
+    p_glBindTexture(GL_TEXTURE_2D, 0);
     p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
     projectm_opengl_render_frame_fbo(a->projectm, a->blit_fbo);
 
@@ -801,6 +924,7 @@ static void render_frame(app *a)
     /* 4. Draw that texture to the window surface and present. */
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     blit_to_window(a);
+
     if (!egl_window_swap(&a->window)) {
         /* A lost surface usually means the window is gone. */
         a->quit = true;
@@ -823,17 +947,13 @@ static void apply_reshape(app *a)
 
     log_debug("reshape: %dx%d (fullscreen=%d)", w, h, (int)a->window.fullscreen);
 
-    /* Keep projectM's internal render target close to the window size so the
-     * blit does not upscale more than it must. The mesh operates in logical
-     * coordinates; the blit maps it onto the (possibly fractional) buffer. */
-    size_t mesh_w = 0, mesh_h = 0;
-    projectm_get_mesh_size(a->projectm, &mesh_w, &mesh_h);
-    if (mesh_w == 0 || mesh_h == 0) {
-        projectm_set_mesh_size(a->projectm,
-                               (size_t)(w < 1920 ? w : 1920),
-                               (size_t)(h < 1080 ? h : 1080));
-    }
+    /* The mesh is the warp grid, not the image size: projectM clamps it to
+     * 300 internally and its default (32x24, the classic MilkDrop value) is
+     * authentic. Arrow keys tune it live; nothing here touches it. */
 
+    /* The window size is what matters visually: projectM sets its viewport
+     * from it and blits the final image at that size into whatever
+     * framebuffer we hand it. Our blit texture must match. */
     projectm_set_window_size(a->projectm, (size_t)w, (size_t)h);
 }
 
@@ -1045,15 +1165,18 @@ static void print_usage(const char *argv0)
             "Options:\n"
             "  -c, --config PATH     Config file (default ~/.config/milkdrop/config)\n"
             "  -p, --preset DIR      Extra directory to scan for presets\n"
+            "  -l, --list            List available presets and exit\n"
             "  -f, --fullscreen      Start fullscreen\n"
             "  -h, --help            Show this help\n"
             "\n"
-            "Keys:\n"
+            "Keys (when running):\n"
             "  n / p / r             Next / previous / random preset\n"
             "  f                     Toggle fullscreen\n"
             "  Up / Down             Beat sensitivity\n"
-            "  Left / Right          Mesh size\n"
-            "  q / Esc               Quit\n",
+            "  Left / Right          Mesh (warp grid) size\n"
+            "  q / Esc               Quit\n\n"
+            "Presets are .milk/.mly/.fse files found recursively in:\n"
+            "  ~/.config/milkdrop/presets  ~/.milkdrop/presets  (and -p dirs)\n",
             argv0);
 }
 
@@ -1062,6 +1185,7 @@ int main(int argc, char **argv)
     const char *config_path = NULL;
     const char *extra_preset_dir = NULL;
     bool force_fullscreen = false;
+    bool list_presets = false;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -1070,6 +1194,8 @@ int main(int argc, char **argv)
             config_path = argv[++i];
         } else if ((strcmp(arg, "-p") == 0 || strcmp(arg, "--preset") == 0) && i + 1 < argc) {
             extra_preset_dir = argv[++i];
+        } else if (strcmp(arg, "-l") == 0 || strcmp(arg, "--list") == 0) {
+            list_presets = true;
         } else if (strcmp(arg, "-f") == 0 || strcmp(arg, "--fullscreen") == 0) {
             force_fullscreen = true;
         } else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
@@ -1108,6 +1234,26 @@ int main(int argc, char **argv)
 
     if (extra_preset_dir)
         str_list_push(&a->config.preset_dirs, extra_preset_dir);
+
+    /* --list: scan and print, no window, no audio, no GL. */
+    if (list_presets) {
+        preset_playlist playlist;
+        memset(&playlist, 0, sizeof(playlist));
+        str_list_init(&playlist.shuffled);
+
+        size_t n = preset_playlist_scan(&playlist, &a->config.preset_dirs);
+        if (n == 0) {
+            printf("no presets found in configured directories\n");
+        } else {
+            for (size_t i = 0; i < playlist.paths.count; i++)
+                printf("%s\n", playlist.paths.items[i]);
+            printf("%zu presets\n", n);
+        }
+
+        preset_playlist_free(&playlist);
+        str_list_free(&a->config.preset_dirs);
+        return 0;
+    }
 
     /* Wayland. */
     struct wl_display *display = wl_display_connect(NULL);
