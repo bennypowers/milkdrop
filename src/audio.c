@@ -688,19 +688,25 @@ void audio_capture_stop(audio_capture *cap)
         cap->thread_started = false;
     }
 
+    /* Disconnect the core and destroy the context BEFORE stopping the loop.
+     * Both remove sources from the loop's poll set; doing it after
+     * pw_thread_loop_destroy removes sources from a freed loop and aborts
+     * in spa's bookkeeping. */
     if (cap->loop) {
+        pw_thread_loop_lock(cap->loop);
+        if (cap->core) {
+            pw_core_disconnect(cap->core);
+            cap->core = NULL;
+        }
+        if (cap->context) {
+            pw_context_destroy(cap->context);
+            cap->context = NULL;
+        }
+        pw_thread_loop_unlock(cap->loop);
+
         pw_thread_loop_stop(cap->loop);
         pw_thread_loop_destroy(cap->loop);
         cap->loop = NULL;
-    }
-
-    if (cap->core) {
-        pw_core_disconnect(cap->core);
-        cap->core = NULL;
-    }
-    if (cap->context) {
-        pw_context_destroy(cap->context);
-        cap->context = NULL;
     }
 
     free(cap->monitor_serial);
