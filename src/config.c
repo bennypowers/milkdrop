@@ -10,6 +10,7 @@
 void config_set_defaults(milkdrop_config *cfg)
 {
     str_list_init(&cfg->preset_dirs);
+    str_list_init(&cfg->texture_dirs);
 
     cfg->scaling = SCALING_FIT;
     cfg->fps_cap = 0;
@@ -20,10 +21,16 @@ void config_set_defaults(milkdrop_config *cfg)
     cfg->idle_inhibit = true;
     cfg->fullscreen = false;
 
-    /* The two directories the plan calls for. Both are optional; a missing
-     * one is skipped at scan time. */
+    /* The directories the plan calls for, both optional; a missing one is
+     * skipped at scan time. */
     str_list_push(&cfg->preset_dirs, "~/.config/milkdrop/presets");
     str_list_push(&cfg->preset_dirs, "~/.milkdrop/presets");
+
+    /* Packaged preset and texture locations used on this system. */
+    str_list_push(&cfg->preset_dirs,
+                  "~/.local/share/milkdrop/presets-cream-of-the-crop");
+    str_list_push(&cfg->texture_dirs,
+                  "~/.local/share/milkdrop/presets-milkdrop-texture-pack/textures");
 }
 
 static char *trim(char *s)
@@ -68,6 +75,9 @@ static void apply_line(milkdrop_config *cfg, char *line)
     if (strcmp(key, "preset_dir") == 0) {
         if (*value)
             str_list_push(&cfg->preset_dirs, value);
+    } else if (strcmp(key, "texture_dir") == 0) {
+        if (*value)
+            str_list_push(&cfg->texture_dirs, value);
     } else if (strcmp(key, "scaling") == 0) {
         if (strcasecmp(value, "fit") == 0)
             cfg->scaling = SCALING_FIT;

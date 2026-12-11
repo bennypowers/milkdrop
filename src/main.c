@@ -105,6 +105,11 @@ typedef struct {
 
 static app *g_app = NULL;
 
+/* Defined in the input section below; attached to the seat at bind time
+ * because wl_seat pushes capabilities immediately and offers no way to
+ * fetch them afterwards. */
+static const struct wl_seat_listener seat_listener;
+
 void app_request_quit(void)
 {
     if (g_app)
@@ -155,6 +160,10 @@ static void registry_global(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
         rs->protocols.seat = wl_registry_bind(registry, name, &wl_seat_interface,
                                               version < 5 ? version : 5);
+        /* Capabilities are pushed right after the bind; a listener attached
+         * later would miss the event and no input objects would exist. */
+        if (rs->protocols.seat && g_app)
+            wl_seat_add_listener(rs->protocols.seat, &seat_listener, g_app);
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
         rs->protocols.wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface,
                                                  version < 1 ? version : 1);
@@ -302,6 +311,7 @@ static void keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
                            struct wl_surface *surface, struct wl_array *keys)
 {
     (void)data; (void)kb; (void)serial; (void)surface; (void)keys;
+    log_info("keyboard: entered");
 }
 
 static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
@@ -314,6 +324,8 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
                          uint32_t time, uint32_t key, uint32_t state)
 {
     (void)serial; (void)time; (void)kb;
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
+        log_debug("key: keysym %u", key);
     handle_key((app *)data, key, state);
 }
 
@@ -482,6 +494,11 @@ static const struct wl_touch_listener touch_listener = {
 static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabilities)
 {
     app *a = data;
+
+    log_info("seat: capabilities %s%s%s",
+             (capabilities & WL_SEAT_CAPABILITY_POINTER) ? "pointer " : "",
+             (capabilities & WL_SEAT_CAPABILITY_KEYBOARD) ? "keyboard " : "",
+             (capabilities & WL_SEAT_CAPABILITY_TOUCH) ? "touch" : "");
 
     if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !a->keyboard) {
         a->keyboard = wl_seat_get_keyboard(seat);
@@ -1140,6 +1157,7 @@ static void app_destroy(app *a)
     egl_window_destroy(&a->window);
     preset_playlist_free(&a->playlist);
     str_list_free(&a->config.preset_dirs);
+    str_list_free(&a->config.texture_dirs);
 
     if (a->fractional_scale)
         wp_fractional_scale_v1_destroy(a->fractional_scale);
@@ -1252,6 +1270,7 @@ int main(int argc, char **argv)
 
         preset_playlist_free(&playlist);
         str_list_free(&a->config.preset_dirs);
+        str_list_free(&a->config.texture_dirs);
         return 0;
     }
 
@@ -1362,6 +1381,34 @@ int main(int argc, char **argv)
         projectm_set_mesh_size(a->projectm, (size_t)a->config.mesh_size,
                                (size_t)a->config.mesh_size);
 
+    /* Preset textures: many presets reference shared texture files. Hand
+     * projectM the configured search paths (expanded, existing only). */
+    if (a->config.texture_dirs.count > 0) {
+        const char **paths = calloc(a->config.texture_dirs.count, sizeof(*paths));
+        char **owned = calloc(a->config.texture_dirs.count, sizeof(*owned));
+        size_t n = 0;
+        if (paths && owned) {
+            for (size_t i = 0; i < a->config.texture_dirs.count; i++) {
+                char *exp = expand_tilde(a->config.texture_dirs.items[i]);
+                if (exp && is_directory(exp)) {
+                    paths[n] = exp;
+                    owned[n] = exp;
+                    n++;
+                } else {
+                    free(exp);
+                }
+            }
+        }
+        if (n > 0) {
+            projectm_set_texture_search_paths(a->projectm, paths, n);
+            log_info("textures: %zu search path%s", n, n == 1 ? "" : "s");
+        }
+        for (size_t i = 0; i < n; i++)
+            free(owned[i]);
+        free(paths);
+        free(owned);
+    }
+
     projectm_set_beat_sensitivity(a->projectm, a->config.beat_sensitivity);
 
     if (a->config.preset_duration > 0.0)
@@ -1373,11 +1420,11 @@ int main(int argc, char **argv)
         log_warn("audio capture unavailable; running without input");
     }
 
-    /* Input. */
-    struct wl_seat *seat = egl_window_seat(&a->window);
-    if (seat)
-        wl_seat_add_listener(seat, &seat_listener, a);
-
+    /* Input. The seat listener is attached at bind time in the registry
+     * handler: wl_seat pushes capabilities immediately after the client
+     * binds it, and there is no request to fetch them after the fact, so a
+     * listener attached later misses the event entirely and no keyboard is
+     * ever created. */
     apply_reshape(a);
     setup_blit(a);
 
