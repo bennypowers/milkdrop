@@ -42,29 +42,31 @@ typedef struct {
     EGLContext egl_context;
     EGLSurface egl_surface;
 
-    /* Current logical size in buffer pixels. */
+    /* Logical (surface-local) size. The buffer is logical * fractional_scale
+     * and the viewport destination is the logical size. */
     int width;
     int height;
 
-    /* Size the compositor last proposed, applied on the next reshape. */
+    /* Size the compositor last proposed via toplevel.configure. */
     uint32_t pending_width;
     uint32_t pending_height;
     bool has_pending_size;
 
-    /* Set while an xdg_surface configure is awaiting its ack. */
+    /* Set by toplevel.configure; main.c consumes it via
+     * egl_window_take_pending_size(). */
+    bool needs_reshape;
+
     /* Set once the compositor's initial configure has been acked. Until
      * then the surface must not be committed with a buffer attached. */
     bool configured;
     uint32_t configure_serial;
 
-    /* Fractional scale, in 1/120 units. 120 == 1.0. */
+    /* Fractional scale in 1/120 units (120 == 1.0), from
+     * wp_fractional_scale_v1.preferred_scale. */
     int32_t fractional_scale;
 
     /* Fullscreen state, tracked by the app. */
     bool fullscreen;
-
-    /* Set when the compositor asked us to configure. */
-    bool needs_reshape;
 } egl_window;
 
 /* Global protocol objects the app registers for; passed into
@@ -95,8 +97,17 @@ bool egl_window_make_current(egl_window *win);
 /* Resize the underlying EGL window and surface for a new buffer size. */
 bool egl_window_resize(egl_window *win, int width, int height);
 
-/* Apply the current viewport (scaling mode dependent). */
-void egl_window_apply_viewport(egl_window *win, int dst_w, int dst_h);
+/* Take the size the compositor proposed, applying the fractional scale to
+ * compute the buffer size and the viewport destination. Returns true when a
+ * new size was applied. Call after every dispatch pass. */
+bool egl_window_take_pending_size(egl_window *win);
+
+/* Set the fractional scale (1/120 units) from a fractional-scale event and
+ * re-apply the buffer/viewport sizing. */
+void egl_window_set_fractional_scale(egl_window *win, int32_t scale_120);
+
+/* Current buffer (pixel) size, i.e. logical * scale. */
+void egl_window_buffer_size(const egl_window *win, int *w, int *h);
 
 /* Set or clear fullscreen on the toplevel. */
 void egl_window_set_fullscreen(egl_window *win, bool fullscreen);

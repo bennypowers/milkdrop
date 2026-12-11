@@ -173,18 +173,33 @@ register the frame callback *before* each commit.
 1. EGL + xdg-shell window + static projectM render, no audio.
    Validate the FBO/blit path first — riskiest glue.  **Done.**
 2. PipeWire capture thread + ring + pcm_add_float. Prove sink-follow by
-   unplugging things.  **Done** (sink-follow by serial not yet exercised;
-   see finding 3).
+   unplugging things.  **Done.** Reconnect-on-error and retarget-on-busiest-
+   sink-change are implemented; the unplug test itself still wants doing
+   with real hardware swaps.
 3. Frame pacing, idle throttle, keyboard controls, preset cycling.
-   **Partially done**: frame pacing and preset cycling work; the idle
-   throttle and key handling are implemented but not yet verified against a
-   live compositor session.
+   **Done.** Idle throttle verified both directions (10 fps silent, 120 fps
+   with signal). Idle detection keys off peak *energy*, not buffer arrival:
+   capture streams deliver zeros forever while a sink exists, so arrival
+   time never goes stale. The render loop polls the display fd with a
+   deadline while throttled — plain wl_display_dispatch deadlocks the slow
+   path (blocks waiting for a frame callback that only comes after a commit
+   we refuse to make until the interval elapses).
 4. Polish: fractional scaling, config, optional D-Bus.
-   **Not done.** Fractional scale is bound but unused; the viewport is
-   created but never applied, so HiDPI is untested.
+   **Fractional scaling done** (wp_fractional_scale_v1 + viewporter wired:
+   buffer = logical × scale, viewport destination = logical). Config done.
+   D-Bus and idle-inhibit-while-playing still open; the idle inhibitor is
+   created/destroyed with stream state but has not been observed against a
+   real lock screen.
 
 Rough scope: ~2-3k lines of C. The library does the hard 95%.
-Currently 3.8k lines including headers.
+Currently ~4k lines including headers.
+
+### Known gaps
+
+- Keyboard/touch handlers implemented but not exercised on a live session.
+- Window-resize path (toplevel configure → EGL resize) wired but not
+  tested against compositor-driven resizes.
+- Sink unplug/replug not tested with physical hardware changes.
 
 ## Reference material
 

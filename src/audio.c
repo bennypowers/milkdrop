@@ -22,16 +22,29 @@
  * adding audible latency to the visualizer's response. */
 #define RING_FRAMES 8192
 
-/* How long a monitor node name we are willing to track. */
-#define MAX_NAME 128
-
 /* ------------------------------------------------------------------------ */
 /* Registry                                                                  */
 /* ------------------------------------------------------------------------ */
 
-typedef struct {
-    audio_capture *cap;
-} registry_data;
+/* Find (or create) the sink_info entry for a node id. */
+static sink_info *find_or_add_sink(audio_capture *cap, uint32_t id,
+                                   const char *name, const char *serial)
+{
+    for (size_t i = 0; i < cap->n_sinks; i++) {
+        if (cap->sinks[i].id == id)
+            return &cap->sinks[i];
+    }
+
+    if (cap->n_sinks >= MAX_SINKS)
+        return NULL;
+
+    sink_info *s = &cap->sinks[cap->n_sinks++];
+    s->id = id;
+    snprintf(s->name, sizeof(s->name), "%s", name ? name : "");
+    s->serial = serial ? strdup(serial) : NULL;
+    s->link_count = 0;
+    return s;
+}
 
 static void registry_global(void *data, uint32_t id, uint32_t permissions,
                             const char *type, uint32_t version,
@@ -41,77 +54,115 @@ static void registry_global(void *data, uint32_t id, uint32_t permissions,
     (void)permissions;
     (void)version;
 
-    if (!spa_streq(type, PW_TYPE_INTERFACE_Node))
-        return;
+    /* Monitor nodes: the classic ALSA-card recording source that mirrors
+     * playback. Some configurations (Pulse/PipeWire-pulse, some WirePlumber
+     * setups) never create these; the sink path below covers them. */
+    if (spa_streq(type, PW_TYPE_INTERFACE_Node)) {
+        const char *media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+        const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+        const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
 
-    const char *media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
-    const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-    const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
-
-    if (!media_class || !node_name)
-        return;
-
-    size_t name_len = strlen(node_name);
-    bool is_monitor = name_len > 8 &&
-                      strcmp(node_name + name_len - 8, ".monitor") == 0;
-
-    /* Two ways to capture system audio, in order of preference:
-     *
-     * 1. A ".monitor" node. This is the classic ALSA-card behaviour: the
-     *    card exposes a recording source that mirrors playback. Some
-     *    configurations (notably Pulse/PipeWire-pulse and some WirePlumber
-     *    setups) do not create these at all.
-     *
-     * 2. The sink itself, targeted by its object.serial. A capture stream
-     *    aimed at an Audio/Sink taps the sink's input, which is exactly the
-     *    audio being played. This works wherever monitors are absent.
-     *
-     * Monitors are preferred when present because they are unambiguously
-     * "whatever is playing", independent of link topology. */
-    bool is_sink = spa_streq(media_class, "Audio/Sink");
-    bool is_monitor_of_output = is_monitor &&
-                                spa_streq(media_class, "Stream/Output/Audio");
-
-    if (!is_monitor_of_output && !is_sink)
-        return;
-
-    /* An explicit override wins over automatic discovery. It may name a
-     * node or a serial, so match either. */
-    if (cap->sink_override[0] != '\0') {
-        bool matches = spa_strstartswith(node_name, cap->sink_override);
-        if (!matches && serial && strcmp(serial, cap->sink_override) == 0)
-            matches = true;
-        if (!matches)
+        if (!media_class || !node_name)
             return;
-    } else if (is_monitor_of_output) {
-        /* Prefer monitors, but remember a sink as a fallback in case no
-         * monitor ever shows up. */
-        if (cap->have_monitor)
+
+        size_t name_len = strlen(node_name);
+        bool is_monitor = name_len > 8 &&
+                          strcmp(node_name + name_len - 8, ".monitor") == 0;
+
+        if (is_monitor && spa_streq(media_class, "Stream/Output/Audio")) {
+            if (!cap->have_monitor) {
+                snprintf(cap->monitor_name, sizeof(cap->monitor_name),
+                         "%s", node_name);
+                cap->monitor_serial = serial ? strdup(serial) : NULL;
+                cap->monitor_id = id;
+                cap->have_monitor = true;
+                log_info("audio: found sink monitor \"%s\" (id %u)",
+                         node_name, id);
+            }
             return;
-    } else if (cap->have_sink) {
+        }
+
+        if (spa_streq(media_class, "Audio/Sink")) {
+            sink_info *s = find_or_add_sink(cap, id, node_name, serial);
+            if (s)
+                log_debug("audio: found sink \"%s\" (id %u, serial %s)",
+                          node_name, id, serial ? serial : "?");
+        }
         return;
     }
 
-    if (is_monitor_of_output) {
-        snprintf(cap->monitor_name, sizeof(cap->monitor_name), "%s", node_name);
-        cap->monitor_serial = serial ? strdup(serial) : NULL;
-        cap->monitor_id = id;
-        cap->have_monitor = true;
-        log_info("audio: found sink monitor \"%s\" (id %u, serial %s)",
-                 node_name, id, serial ? serial : "?");
-    } else {
-        snprintf(cap->sink_name, sizeof(cap->sink_name), "%s", node_name);
-        cap->sink_serial = serial ? strdup(serial) : NULL;
-        cap->sink_id = id;
-        cap->have_sink = true;
-        log_debug("audio: found sink \"%s\" (id %u, serial %s)",
-                  node_name, id, serial ? serial : "?");
+    /* Links: count them per target sink. The sink with the most playback
+     * links is the one actually in use, which is the closest thing to a
+     * "default sink" the native API offers. */
+    if (spa_streq(type, "PipeWire:Interface:Link")) {
+        const char *in_node = spa_dict_lookup(props, "link.input.node");
+        if (!in_node)
+            return;
+
+        uint32_t sink_id = (uint32_t)strtoul(in_node, NULL, 10);
+        for (size_t i = 0; i < cap->n_sinks; i++) {
+            if (cap->sinks[i].id == sink_id) {
+                cap->sinks[i].link_count++;
+                return;
+            }
+        }
     }
+}
+
+static void registry_global_remove(void *data, uint32_t id)
+{
+    audio_capture *cap = data;
+
+    if (cap->have_monitor && cap->monitor_id == id) {
+        log_info("audio: monitor node %u went away", id);
+        cap->have_monitor = false;
+        free(cap->monitor_serial);
+        cap->monitor_serial = NULL;
+    }
+
+    for (size_t i = 0; i < cap->n_sinks; i++) {
+        if (cap->sinks[i].id == id) {
+            log_debug("audio: sink node %u went away", id);
+            free(cap->sinks[i].serial);
+            cap->sinks[i] = cap->sinks[--cap->n_sinks];
+            break;
+        }
+    }
+}
+
+/* The sink we should be capturing: most playback links wins; on a tie or
+ * with no links at all, the first sink seen. Returns NULL when there are no
+ * sinks at all. */
+static const sink_info *pick_best_sink(const audio_capture *cap)
+{
+    const sink_info *best = NULL;
+
+    for (size_t i = 0; i < cap->n_sinks; i++) {
+        const sink_info *s = &cap->sinks[i];
+
+        /* An explicit config override wins, matched by name prefix or
+         * serial. */
+        if (cap->sink_override[0] != '\0') {
+            bool matches = spa_strstartswith(s->name, cap->sink_override);
+            if (!matches && s->serial &&
+                strcmp(s->serial, cap->sink_override) == 0)
+                matches = true;
+            if (matches)
+                return s;
+            continue;
+        }
+
+        if (best == NULL || s->link_count > best->link_count)
+            best = s;
+    }
+
+    return best;
 }
 
 static const struct pw_registry_events registry_events = {
     PW_VERSION_REGISTRY_EVENTS,
     .global = registry_global,
+    .global_remove = registry_global_remove,
 };
 
 /* ------------------------------------------------------------------------ */
@@ -184,6 +235,18 @@ static void downmix_to_stereo(const float *src, float *dst,
     }
 }
 
+/* Per-thread downmix scratch, allocated on first use in on_process and
+ * freed when the capture thread exits. */
+static __thread float *g_scratch = NULL;
+static __thread size_t g_scratch_frames = 0;
+
+static void free_thread_scratch(void)
+{
+    free(g_scratch);
+    g_scratch = NULL;
+    g_scratch_frames = 0;
+}
+
 static void on_process(void *data)
 {
     audio_capture *cap = data;
@@ -199,8 +262,10 @@ static void on_process(void *data)
     }
 
     struct spa_data *d = &spa_buf->datas[0];
-    if (!d->data || !d->chunk)
+    if (!d->chunk) {
+        pw_stream_queue_buffer(cap->stream, buf);
         return;
+    }
 
     size_t frame_size = (size_t)(cap->channels * cap->sample_bytes);
     if (frame_size == 0)
@@ -208,36 +273,51 @@ static void on_process(void *data)
 
     size_t frame_count = d->chunk->size / frame_size;
 
-    if (frame_count == 0) {
+    if (frame_size == 0 || frame_count == 0) {
         pw_stream_queue_buffer(cap->stream, buf);
         return;
     }
 
     /* Convert into a scratch stereo float buffer, then hand it to the ring.
      * Allocation happens once per stream, not per buffer. */
-    static __thread float *scratch = NULL;
-    static __thread size_t scratch_frames = 0;
-
-    if (scratch_frames < frame_count) {
-        free(scratch);
-        scratch = malloc(frame_count * 2 * sizeof(float));
-        scratch_frames = scratch ? frame_count : 0;
-        if (!scratch) {
+    if (g_scratch_frames < frame_count) {
+        free(g_scratch);
+        g_scratch = malloc(frame_count * 2 * sizeof(float));
+        g_scratch_frames = g_scratch ? frame_count : 0;
+        if (!g_scratch) {
             pw_stream_queue_buffer(cap->stream, buf);
             return;
         }
     }
 
     /* The chunk offset is relative to the mapped data region. */
+    if (!d->data) {
+        pw_stream_queue_buffer(cap->stream, buf);
+        return;
+    }
     const char *base = (const char *)d->data + d->chunk->offset;
 
-    downmix_to_stereo((const float *)base, scratch,
+    downmix_to_stereo((const float *)base, g_scratch,
                       frame_count, cap->channels, cap->is_float, cap->sample_bytes);
 
-    pcm_ring_push(&cap->ring, scratch, frame_count);
+    pcm_ring_push(&cap->ring, g_scratch, frame_count);
 
-    atomic_store_explicit(&cap->last_sample_ns, (uint64_t)monotonic_seconds() * 1000000000ull,
-                          memory_order_relaxed);
+    /* Track audible signal, not buffer arrival. A capture stream keeps
+     * delivering zeros while the sink is idle or suspended, so the idle
+     * throttle keys off peak energy. */
+    {
+        float peak = 0.0f;
+        for (size_t i = 0; i < frame_count * 2; i++) {
+            float v = g_scratch[i] < 0 ? -g_scratch[i] : g_scratch[i];
+            if (v > peak)
+                peak = v;
+        }
+        if (peak > 1e-4f) {
+            atomic_store_explicit(&cap->last_active_ns,
+                                  (uint64_t)monotonic_seconds() * 1000000000ull,
+                                  memory_order_relaxed);
+        }
+    }
 
     buf->size = (uint64_t)frame_count;
     pw_stream_queue_buffer(cap->stream, buf);
@@ -334,6 +414,104 @@ static bool build_formats(const struct spa_pod **params, uint32_t n_params,
 /* Lifecycle                                                                 */
 /* ------------------------------------------------------------------------ */
 
+/* Tear the stream down. Caller holds the loop lock. */
+static void destroy_stream(audio_capture *cap)
+{
+    if (!cap->stream)
+        return;
+    pw_stream_disconnect(cap->stream);
+    pw_stream_destroy(cap->stream);
+    cap->stream = NULL;
+    atomic_store_explicit(&cap->streaming, false, memory_order_relaxed);
+}
+
+/* Create and connect the capture stream against the currently discovered
+ * target. Caller holds the loop lock. Returns true on success.
+ *
+ * Target preference:
+ *   1. a monitor node, by serial (or name);
+ *   2. the sink itself, by object.serial.
+ *
+ * Targeting by serial matters: PipeWire resolves target.object against
+ * object.serial and object.path, and a bare sink *name* is not resolvable
+ * for a capture stream on every backend. With nothing discovered we fall
+ * back to autoconnect. */
+static bool connect_stream(audio_capture *cap)
+{
+    struct pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_NAME, "milkdrop capture",
+        PW_KEY_NODE_NAME, "milkdrop",
+        NULL);
+
+    const char *target = NULL;
+    if (cap->have_monitor) {
+        target = cap->monitor_serial ? cap->monitor_serial : cap->monitor_name;
+        log_info("audio: targeting monitor %s", target);
+        cap->have_target_sink = false;
+    } else {
+        const sink_info *best = pick_best_sink(cap);
+        if (best) {
+            /* Serial, not name: PipeWire resolves target.object against
+             * object.serial and object.path, and a bare sink *name* is not
+             * resolvable for a capture stream on every backend. */
+            target = best->serial ? best->serial : best->name;
+            cap->target_sink_id = best->id;
+            cap->have_target_sink = true;
+            log_info("audio: targeting sink \"%s\" (id %u, %u link%s)",
+                     best->name, best->id, best->link_count,
+                     best->link_count == 1 ? "" : "s");
+        }
+    }
+
+    if (target)
+        pw_properties_set(props, PW_KEY_TARGET_OBJECT, target);
+
+    cap->stream = pw_stream_new_simple(pw_thread_loop_get_loop(cap->loop),
+                                       "milkdrop-capture",
+                                       props,
+                                       &stream_events,
+                                       cap);
+    if (!cap->stream) {
+        log_error("audio: pw_stream_new_simple failed");
+        pw_properties_free(props);
+        return false;
+    }
+
+    /* Default to stereo float for the downmix path until negotiation says
+     * otherwise. */
+    cap->channels = 2;
+    cap->is_float = true;
+    cap->sample_bytes = 4;
+    cap->rate = 48000;
+
+    uint8_t pod_buffer[512];
+    struct spa_pod_builder builder;
+    const struct spa_pod *params[2] = { NULL, NULL };
+
+    if (!build_formats(params, 2, &builder, pod_buffer, sizeof(pod_buffer))) {
+        log_error("audio: could not build format params");
+        pw_stream_destroy(cap->stream);
+        cap->stream = NULL;
+        return false;
+    }
+
+    int res = pw_stream_connect(cap->stream,
+                                PW_DIRECTION_INPUT,
+                                PW_ID_ANY,
+                                (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT |
+                                                       PW_STREAM_FLAG_MAP_BUFFERS),
+                                params, 2);
+    if (res < 0) {
+        log_error("audio: pw_stream_connect failed: %s", spa_strerror(res));
+        pw_stream_destroy(cap->stream);
+        cap->stream = NULL;
+        return false;
+    }
+
+    log_info("audio: capture stream connected");
+    return true;
+}
+
 static void *capture_thread(void *user_data)
 {
     audio_capture *cap = user_data;
@@ -352,100 +530,92 @@ static void *capture_thread(void *user_data)
         log_debug("audio: registry wait returned early");
     }
 
-    if (!cap->have_monitor && !cap->have_sink) {
+    if (!cap->have_monitor && cap->n_sinks == 0) {
         log_warn("audio: no audio sink found yet; will keep watching");
     }
 
-    /* Build the stream. Target preference:
-     *   1. a monitor node, by name;
-     *   2. the sink itself, by object.serial.
-     *
-     * Targeting by serial matters: PipeWire resolves target.object against
-     * object.serial and object.path, and a bare sink *name* is not
-     * resolvable for a capture stream on every backend. With neither found
-     * we fall back to autoconnect. */
-    struct pw_properties *props = pw_properties_new(
-        PW_KEY_MEDIA_NAME, "milkdrop capture",
-        PW_KEY_NODE_NAME, "milkdrop",
-        NULL);
-
-    const char *target = NULL;
-    if (cap->have_monitor) {
-        target = cap->monitor_serial ? cap->monitor_serial : cap->monitor_name;
-        log_info("audio: targeting monitor %s", target);
-    } else if (cap->have_sink && cap->sink_serial) {
-        target = cap->sink_serial;
-        log_info("audio: no monitor nodes; targeting sink %s by serial",
-                 cap->sink_name);
-    } else if (cap->have_sink) {
-        target = cap->sink_name;
-        log_info("audio: targeting sink %s by name", target);
-    }
-
-    if (target)
-        pw_properties_set(props, PW_KEY_TARGET_OBJECT, target);
-
-    cap->stream = pw_stream_new_simple(pw_thread_loop_get_loop(cap->loop),
-                                       "milkdrop-capture",
-                                       props,
-                                       &stream_events,
-                                       cap);
-    if (!cap->stream) {
-        log_error("audio: pw_stream_new_simple failed");
-        pw_properties_free(props);
-        pw_thread_loop_unlock(cap->loop);
-        return NULL;
-    }
-
-    /* Default to stereo float for the downmix path until negotiation says
-     * otherwise. */
-    cap->channels = 2;
-    cap->is_float = true;
-    cap->sample_bytes = 4;
-    cap->rate = 48000;
-
-    uint8_t pod_buffer[512];
-    struct spa_pod_builder builder;
-    const struct spa_pod *params[2] = { NULL, NULL };
-
-    if (!build_formats(params, 2, &builder, pod_buffer, sizeof(pod_buffer))) {
-        log_error("audio: could not build format params");
-        pw_stream_destroy(cap->stream);
-        cap->stream = NULL;
-        pw_thread_loop_unlock(cap->loop);
-        return NULL;
-    }
-
-    int res = pw_stream_connect(cap->stream,
-                                PW_DIRECTION_INPUT,
-                                PW_ID_ANY,
-                                (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT |
-                                                       PW_STREAM_FLAG_MAP_BUFFERS),
-                                params, 2);
-    if (res < 0) {
-        log_error("audio: pw_stream_connect failed: %s", spa_strerror(res));
-        pw_stream_destroy(cap->stream);
-        cap->stream = NULL;
-    } else {
-        cap->running = true;
-        log_info("audio: capture stream connected");
-    }
+    connect_stream(cap);
+    cap->running = true;
 
     pw_thread_loop_unlock(cap->loop);
 
-    /* Run until told to stop. */
+    /* Run until told to stop.
+     *
+     * Sink-follow: when the targeted sink disappears (unplug, profile
+     * switch) the stream goes to ERROR/UNCONNECTED and the registry drops
+     * the global. We rebuild the stream against whatever sink now looks
+     * busiest. Playback also migrating to a different sink while this one
+     * keeps working is caught by the retarget check below. Retries are
+     * paced at ~1 Hz so a sink-less system does not spin. */
+    double next_retry = 0.0;
+
     while (!atomic_load_explicit(&cap->quit, memory_order_relaxed)) {
         pw_thread_loop_wait(cap->loop);
+
+        pw_thread_loop_lock(cap->loop);
+
+        enum pw_stream_state state = cap->stream
+            ? pw_stream_get_state(cap->stream, NULL)
+            : PW_STREAM_STATE_UNCONNECTED;
+
+        bool broken =
+            !cap->stream ||
+            state == PW_STREAM_STATE_ERROR ||
+            state == PW_STREAM_STATE_UNCONNECTED;
+
+        /* Retarget when the busiest sink is no longer the one we target. */
+        bool retarget = false;
+        if (!broken && !cap->have_monitor && cap->have_target_sink) {
+            const sink_info *best = pick_best_sink(cap);
+            retarget = best && best->id != cap->target_sink_id;
+        }
+
+        if (!broken && !retarget) {
+            pw_thread_loop_unlock(cap->loop);
+            continue;
+        }
+
+        double now = monotonic_seconds();
+        if (now < next_retry) {
+            pw_thread_loop_unlock(cap->loop);
+            continue;
+        }
+        next_retry = now + 1.0;
+
+        /* Let the registry deliver pending removal/addition events before
+         * re-picking a target. */
+        pw_thread_loop_unlock(cap->loop);
+        pw_thread_loop_timed_wait(cap->loop, 0);
+        pw_thread_loop_lock(cap->loop);
+
+        if (atomic_load_explicit(&cap->quit, memory_order_relaxed)) {
+            pw_thread_loop_unlock(cap->loop);
+            break;
+        }
+
+        if (broken)
+            log_info("audio: stream broken, reconnecting");
+        else
+            log_info("audio: playback moved to another sink, retargeting");
+
+        destroy_stream(cap);
+        connect_stream(cap);
+
+        pw_thread_loop_unlock(cap->loop);
     }
 
     pw_thread_loop_lock(cap->loop);
     cap->running = false;
-    if (cap->stream) {
-        pw_stream_disconnect(cap->stream);
-        pw_stream_destroy(cap->stream);
-        cap->stream = NULL;
+    destroy_stream(cap);
+    if (cap->registry) {
+        spa_hook_remove(&cap->registry_hook);
+        pw_proxy_destroy((struct pw_proxy *)cap->registry);
+        cap->registry = NULL;
     }
     pw_thread_loop_unlock(cap->loop);
+
+    /* Release the per-thread downmix scratch before exiting. */
+    free_thread_scratch();
 
     return NULL;
 }
@@ -455,7 +625,7 @@ bool audio_capture_start(audio_capture *cap, const char *sink_override)
     memset(cap, 0, sizeof(*cap));
     atomic_store(&cap->quit, false);
     atomic_store(&cap->streaming, false);
-    atomic_store(&cap->last_sample_ns, 0);
+    atomic_store(&cap->last_active_ns, 0);
 
     if (sink_override && *sink_override)
         snprintf(cap->sink_override, sizeof(cap->sink_override), "%s", sink_override);
@@ -499,12 +669,13 @@ bool audio_capture_start(audio_capture *cap, const char *sink_override)
     pw_thread_loop_unlock(cap->loop);
 
     /* The capture thread owns the stream and the registry listener. */
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, capture_thread, cap) != 0) {
+    if (pthread_create(&cap->thread, NULL, capture_thread, cap) != 0) {
         log_error("audio: could not start capture thread");
+        cap->thread = (pthread_t)0;
+        cap->thread_started = false;
         return false;
     }
-    pthread_detach(thread);
+    cap->thread_started = true;
 
     return true;
 }
@@ -514,10 +685,16 @@ void audio_capture_stop(audio_capture *cap)
     atomic_store_explicit(&cap->quit, true, memory_order_relaxed);
 
     if (cap->loop) {
+        /* Wake the capture thread out of pw_thread_loop_wait so it can
+         * observe the quit flag and tear the stream down. */
         pw_thread_loop_signal(cap->loop, false);
-        /* Give the capture thread a moment to tear the stream down. */
-        for (int i = 0; i < 50 && cap->loop && cap->running; i++)
-            sleep_ms(20);
+    }
+
+    /* Join before touching the loop, core, or context: the thread uses all
+     * three, and freeing them underneath it is a use-after-free. */
+    if (cap->thread_started) {
+        pthread_join(cap->thread, NULL);
+        cap->thread_started = false;
     }
 
     if (cap->loop) {
@@ -537,15 +714,19 @@ void audio_capture_stop(audio_capture *cap)
 
     free(cap->monitor_serial);
     cap->monitor_serial = NULL;
-    free(cap->sink_serial);
-    cap->sink_serial = NULL;
+    for (size_t i = 0; i < cap->n_sinks; i++)
+        free(cap->sinks[i].serial);
+    cap->n_sinks = 0;
 
     pcm_ring_free(&cap->ring);
 }
 
 double audio_capture_silence_seconds(const audio_capture *cap)
 {
-    uint64_t last = atomic_load_explicit(&((audio_capture *)cap)->last_sample_ns,
+    /* Time since the last *audible* buffer, not the last buffer. Capture
+     * streams keep delivering zeros while idle, so arrival time would never
+     * cross the idle threshold. */
+    uint64_t last = atomic_load_explicit(&((audio_capture *)cap)->last_active_ns,
                                          memory_order_relaxed);
     if (last == 0)
         return -1.0;

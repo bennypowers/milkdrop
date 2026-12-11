@@ -266,6 +266,8 @@ bool egl_window_init(egl_window *win,
 
     if (win->viewporter) {
         win->viewport = wp_viewporter_get_viewport(win->viewporter, win->surface);
+        if (win->viewport)
+            wp_viewport_set_destination(win->viewport, width, height);
     }
 
     /* A context with no specific version request: ask for the highest the
@@ -374,22 +376,56 @@ bool egl_window_resize(egl_window *win, int width, int height)
     win->width = width;
     win->height = height;
 
-    wl_egl_window_resize(win->egl_window, width, height, 0, 0);
+    /* Buffer size follows the fractional scale; the viewport maps the buffer
+     * back down to logical coordinates for the compositor. Without the
+     * viewport the compositor would show a cropped corner at scale > 1. */
+    int buf_w, buf_h;
+    egl_window_buffer_size(win, &buf_w, &buf_h);
+
+    wl_egl_window_resize(win->egl_window, buf_w, buf_h, 0, 0);
+
+    if (win->viewport)
+        wp_viewport_set_destination(win->viewport, width, height);
+
     return true;
 }
 
-void egl_window_apply_viewport(egl_window *win, int dst_w, int dst_h)
+void egl_window_buffer_size(const egl_window *win, int *w, int *h)
 {
-    if (!win->viewport)
+    int32_t scale = win->fractional_scale > 0 ? win->fractional_scale : 120;
+    *w = (win->width * scale + 60) / 120;   /* round to nearest */
+    *h = (win->height * scale + 60) / 120;
+}
+
+bool egl_window_take_pending_size(egl_window *win)
+{
+    if (!win->needs_reshape)
+        return false;
+
+    win->needs_reshape = false;
+
+    if (!win->has_pending_size)
+        return false;
+
+    win->has_pending_size = false;
+    return egl_window_resize(win, (int)win->pending_width,
+                             (int)win->pending_height);
+}
+
+void egl_window_set_fractional_scale(egl_window *win, int32_t scale_120)
+{
+    if (scale_120 <= 0 || scale_120 == win->fractional_scale)
         return;
 
-    if (dst_w <= 0 || dst_h <= 0) {
-        wp_viewport_destroy(win->viewport);
-        win->viewport = NULL;
-        return;
-    }
+    win->fractional_scale = scale_120;
 
-    wp_viewport_set_destination(win->viewport, dst_w, dst_h);
+    /* Re-apply: buffer size and viewport both depend on the scale. Passing
+     * the current logical size forces egl_window_resize to recompute even
+     * though the logical size is unchanged. */
+    int w = win->width, h = win->height;
+    win->width = 0;
+    win->height = 0;
+    egl_window_resize(win, w, h);
 }
 
 void egl_window_set_fullscreen(egl_window *win, bool fullscreen)

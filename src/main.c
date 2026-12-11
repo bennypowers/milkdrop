@@ -2,6 +2,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,9 +55,7 @@ typedef struct {
     /* GL objects for the blit path. */
     GLuint blit_fbo;
     GLuint blit_texture;
-    GLuint blit_vao;
     GLuint blit_vbo;
-    bool has_vao;
     bool has_vbo;
 
     /* projectM's render target size, from projectm_get_mesh_size(). */
@@ -85,8 +85,6 @@ typedef struct {
 
     /* Lifecycle. */
     volatile bool quit;
-    volatile bool reshape_pending;
-    int pending_width, pending_height;
 
     /* Set by the frame callback; drives the render loop. */
     struct wl_callback *frame_callback;
@@ -209,7 +207,6 @@ static void handle_key(app *a, uint32_t key, uint32_t state)
         break;
     case XKB_KEY_f:
         egl_window_set_fullscreen(&a->window, !a->window.fullscreen);
-        a->reshape_pending = true;
         break;
     case XKB_KEY_n: {
         const char *path = preset_playlist_next(&a->playlist);
@@ -521,6 +518,31 @@ static const struct wl_callback_listener frame_listener = {
 };
 
 /* ------------------------------------------------------------------------ */
+/* Fractional scale                                                          */
+/* ------------------------------------------------------------------------ */
+
+static void fractional_scale_preferred(void *data,
+                                       struct wp_fractional_scale_v1 *fs,
+                                       uint32_t scale_120)
+{
+    app *a = data;
+    (void)fs;
+
+    /* The protocol sends the scale as a uint in 1/120 units. */
+    if (scale_120 == 0)
+        return;
+
+    if ((int32_t)scale_120 != a->window.fractional_scale) {
+        log_info("fractional scale: %.2fx", (double)scale_120 / 120.0);
+        egl_window_set_fractional_scale(&a->window, scale_120);
+    }
+}
+
+static const struct wp_fractional_scale_v1_listener fractional_scale_listener = {
+    .preferred_scale = fractional_scale_preferred,
+};
+
+/* ------------------------------------------------------------------------ */
 /* Preset loading                                                            */
 /* ------------------------------------------------------------------------ */
 
@@ -636,13 +658,14 @@ static void free_blit(app *a)
 }
 
 /* Bind projectM's rendered texture and draw it to the window, applying the
- * configured scaling mode. */
+ * configured scaling mode. The destination is the EGL buffer size (logical
+ * size x fractional scale); the viewport maps that back to logical space. */
 static void blit_to_window(app *a)
 {
-    int win_w = a->window.width;
-    int win_h = a->window.height;
+    int buf_w, buf_h;
+    egl_window_buffer_size(&a->window, &buf_w, &buf_h);
 
-    if (win_w <= 0 || win_h <= 0)
+    if (buf_w <= 0 || buf_h <= 0)
         return;
 
     size_t tex_w = a->render_width;
@@ -656,15 +679,18 @@ static void blit_to_window(app *a)
         return;
 
     /* Letterbox / stretch / integer-scale the source rectangle inside the
-     * window. This is the whole point of rendering to our own FBO instead of
+     * buffer. This is the whole point of rendering to our own FBO instead of
      * letting projectM draw to the default framebuffer. */
-    double scale_x = (double)win_w / (double)tex_w;
-    double scale_y = (double)win_h / (double)tex_h;
+    double scale_x = (double)buf_w / (double)tex_w;
+    double scale_y = (double)buf_h / (double)tex_h;
     double scale = scale_x;
 
     switch (a->config.scaling) {
     case SCALING_FILL:
-        /* Stretch: use both axes independently via the viewport mapping. */
+        /* Stretch: use both axes independently. Approximated by scaling to
+         * the larger axis and letting the viewport mapping correct it;
+         * exact stretch needs a source rectangle, which we do not set. */
+        scale = scale_x > scale_y ? scale_x : scale_y;
         break;
     case SCALING_INTEGER:
         scale = floor(scale_x < scale_y ? scale_x : scale_y);
@@ -679,8 +705,8 @@ static void blit_to_window(app *a)
 
     int draw_w = (int)((double)tex_w * scale);
     int draw_h = (int)((double)tex_h * scale);
-    int offset_x = (win_w - draw_w) / 2;
-    int offset_y = (win_h - draw_h) / 2;
+    int offset_x = (buf_w - draw_w) / 2;
+    int offset_y = (buf_h - draw_h) / 2;
 
     p_glViewport(offset_x, offset_y, draw_w, draw_h);
     p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -798,7 +824,8 @@ static void apply_reshape(app *a)
     log_debug("reshape: %dx%d (fullscreen=%d)", w, h, (int)a->window.fullscreen);
 
     /* Keep projectM's internal render target close to the window size so the
-     * blit does not upscale more than it must. */
+     * blit does not upscale more than it must. The mesh operates in logical
+     * coordinates; the blit maps it onto the (possibly fractional) buffer. */
     size_t mesh_w = 0, mesh_h = 0;
     projectm_get_mesh_size(a->projectm, &mesh_w, &mesh_h);
     if (mesh_w == 0 || mesh_h == 0) {
@@ -879,40 +906,76 @@ static void run(app *a)
     egl_window_commit(&a->window);
 
     while (!a->quit) {
-        /* Drain all pending Wayland events. This delivers configure, frame
-         * callbacks, and input in one pass. */
-        if (wl_display_dispatch(a->window.display) == -1) {
-            log_error("Wayland connection lost");
-            break;
-        }
-
-
-        /* Apply a pending resize before rendering. */
-        if (a->reshape_pending) {
-            a->reshape_pending = false;
-            apply_reshape(a);
-        }
-
-        /* Decide whether to render this iteration. */
+        /* Wait for Wayland events, with a timeout while throttled.
+         *
+         * Plain wl_display_dispatch would deadlock the slow path: it blocks
+         * until an event arrives, the only event source is the frame
+         * callback, and the callback only comes after a commit we refuse to
+         * make until the idle interval elapses. So poll the display fd with
+         * a deadline instead. */
         double now = monotonic_seconds();
+        double silence = audio_capture_silence_seconds(&a->audio);
+        bool slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
+
+        int timeout_ms = -1;
+        if (slow) {
+            double interval = 1.0 / (double)IDLE_FPS;
+            double due = a->last_idle_frame + interval - now;
+            timeout_ms = due <= 0 ? 0 : (int)(due * 1000.0);
+            if (timeout_ms > 100) /* coalesce: do not spin on tiny sleeps */
+                timeout_ms = 100;
+        }
+
+        int fd = wl_display_get_fd(a->window.display);
+        while (wl_display_prepare_read(a->window.display) != 0) {
+            wl_display_dispatch_pending(a->window.display);
+        }
+        wl_display_flush(a->window.display);
+
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pres = poll(&pfd, 1, timeout_ms);
+
+        if (pres > 0 && (pfd.revents & POLLIN)) {
+            wl_display_read_events(a->window.display);
+            wl_display_dispatch_pending(a->window.display);
+        } else {
+            wl_display_cancel_read(a->window.display);
+            if (pres < 0 && errno != EINTR) {
+                log_error("Wayland connection lost (poll error)");
+                break;
+            }
+        }
+
+        /* Apply a compositor-proposed resize (window drag, fullscreen
+         * toggle) before rendering. */
+        if (egl_window_take_pending_size(&a->window))
+            apply_reshape(a);
+
+        /* Decide whether to render this iteration.
+         *
+         * While there is no audible signal (never played, or silent for
+         * IDLE_TIMEOUT_SECONDS) we pace by the clock at IDLE_FPS. The frame
+         * callback must not override that, or the compositor's rate would
+         * win and we would render at full rate no matter what the audio is
+         * doing. */
+        now = monotonic_seconds();
+        silence = audio_capture_silence_seconds(&a->audio);
+        slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
+
         bool render_now = false;
 
-        if (a->frame_ready) {
+        if (slow) {
+            double interval = 1.0 / (double)IDLE_FPS;
+            if (now - a->last_idle_frame >= interval) {
+                a->last_idle_frame = now;
+                render_now = true;
+                /* A pending frame callback is stale at this pace; drop the
+                 * flag so the next render re-arms cleanly. */
+                a->frame_ready = false;
+            }
+        } else if (a->frame_ready) {
             a->frame_ready = false;
             render_now = true;
-        } else {
-            /* No frame callback pending: either we are throttled while idle,
-             * or the compositor has not asked for another frame. */
-            double silence = audio_capture_silence_seconds(&a->audio);
-            bool idle = silence > IDLE_TIMEOUT_SECONDS;
-
-            if (idle) {
-                double interval = 1.0 / (double)IDLE_FPS;
-                if (now - a->last_idle_frame >= interval) {
-                    a->last_idle_frame = now;
-                    render_now = true;
-                }
-            }
         }
 
         if (render_now) {
@@ -1085,6 +1148,17 @@ int main(int argc, char **argv)
         wl_registry_destroy(registry);
         wl_display_disconnect(display);
         return 1;
+    }
+
+    /* Fractional scaling: ask for preferred-scale events on our surface.
+     * Without this a scaled output (e.g. 150%) shows a cropped corner,
+     * because the compositor maps buffer pixels 1:1. */
+    if (a->fractional_manager) {
+        a->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
+            a->fractional_manager, a->window.surface);
+        if (a->fractional_scale)
+            wp_fractional_scale_v1_add_listener(a->fractional_scale,
+                                                &fractional_scale_listener, a);
     }
 
     if (a->config.fullscreen)

@@ -4,21 +4,36 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <pthread.h>
+
 #include <pipewire/pipewire.h>
 
 #include "ring.h"
 
 /* PipeWire capture, on its own thread.
  *
- * The stream is bound to the default sink's monitor, which is what makes
- * "capture whatever the system is playing" work: PipeWire follows sink
- * changes (HDMI -> headphones) on its own, no extra code here. The monitor
- * is resolved through the registry rather than a hardcoded node id, so a
- * sink being removed and replaced rebinds automatically.
+ * Captures whatever the system is playing. PipeWire's native API has no
+ * "default sink" concept, so sink choice is heuristic:
+ *
+ *   1. A ".monitor" node wins when one exists (classic ALSA-card behaviour:
+ *      a recording source mirroring playback).
+ *   2. Otherwise target the sink that playback streams are actually linked
+ *      to. Links appear as registry globals, so counting them per sink
+ *      identifies the sink in use; when the busiest sink changes (output
+ *      device switched mid-song) the stream reconnects to the new one.
  *
  * Data lands in an SPSC ring that the render thread drains. pcm_add_* is not
  * documented as thread safe, and the ring also decouples the realtime audio
  * thread from a render thread that may stall on the GPU. */
+
+#define MAX_SINKS 8
+
+typedef struct {
+    uint32_t id;
+    char name[128];
+    char *serial;
+    uint32_t link_count;   /* links from playback streams into this sink */
+} sink_info;
 
 typedef struct {
     struct pw_thread_loop *loop;
@@ -36,40 +51,49 @@ typedef struct {
     bool is_float;      /* true for F32, false for integer PCM */
     int sample_bytes;   /* bytes per sample per channel */
 
-    /* Target we are currently bound to. A monitor node is preferred; a sink
-     * targeted by object.serial is the fallback for setups that expose no
-     * monitors at all. */
+    /* Monitor node, when one exists. Preferred capture target. */
     char monitor_name[128];
     char *monitor_serial;
     uint32_t monitor_id;
     bool have_monitor;
 
-    char sink_name[128];
-    char *sink_serial;
-    uint32_t sink_id;
-    bool have_sink;
+    /* All known sinks, with per-sink link counts. */
+    sink_info sinks[MAX_SINKS];
+    size_t n_sinks;
 
-    /* Sink-override from config, if any. Empty means "default sink". */
+    /* Sink-override from config, if any. Empty means automatic. */
     char sink_override[128];
 
-    /* Statistics for the idle throttle. */
-    _Atomic uint64_t last_sample_ns;
+    /* The sink id we last targeted, for retarget detection. */
+    uint32_t target_sink_id;
+    bool have_target_sink;
+
+    /* Timestamp of the last buffer that carried audible signal. Capture
+     * streams deliver silence continuously while a sink exists, so sample
+     * *arrival* is not a usable idle signal; peak energy is. */
+    _Atomic uint64_t last_active_ns;
+
+    /* Capture thread handle; joined on stop so teardown cannot race it. */
+    pthread_t thread;
+    bool thread_started;
+
+    /* Statistics. */
     _Atomic bool streaming;
 
     bool running;
-    bool quit;
+    _Atomic bool quit;
 } audio_capture;
 
 /* Start capture. `sink_override` may be NULL. Returns false if the PipeWire
  * connection could not be established; a failed stream connect is not fatal
- * (the monitor may appear later), so this only fails on hard errors. */
+ * (the sink may appear later), so this only fails on hard errors. */
 bool audio_capture_start(audio_capture *cap, const char *sink_override);
 
 /* Stop and join the thread. */
 void audio_capture_stop(audio_capture *cap);
 
-/* Seconds since the last audio sample arrived, or -1 if never. Used by the
- * render loop to decide when to throttle. */
+/* Seconds since the last *audible* buffer, or -1 if nothing audible has
+ * ever been captured. Used by the render loop to decide when to throttle. */
 double audio_capture_silence_seconds(const audio_capture *cap);
 
 /* True while a stream is actively producing samples. */

@@ -89,7 +89,17 @@ size_t preset_playlist_scan(preset_playlist *playlist, const str_list *dirs)
         free(expanded);
     }
 
-    playlist->shuffled = playlist->paths;
+    playlist->shuffled.count = 0;
+    playlist->shuffled.capacity = 0;
+    playlist->shuffled.items = NULL;
+
+    /* Copy the paths by value. str_list_free frees every item, so sharing
+     * the items array between two lists would double-free on teardown. */
+    for (size_t i = 0; i < playlist->paths.count; i++) {
+        if (!str_list_push(&playlist->shuffled, playlist->paths.items[i]))
+            break;
+    }
+
     playlist->index = 0;
     playlist->current[0] = '\0';
 
