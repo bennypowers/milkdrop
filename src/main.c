@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -83,6 +84,13 @@ typedef struct {
     struct wl_touch *touch;
     uint32_t pointer_x, pointer_y;      /* In surface coordinates. */
     bool pointer_inside;
+
+    /* xkbcommon: wl_keyboard delivers raw keycodes, and the actions are
+     * defined on keysyms, so we translate. The keymap arrives with the
+     * keyboard and can change (layout switch). */
+    struct xkb_context *xkb_context;
+    struct xkb_keymap *xkb_keymap;
+    struct xkb_state *xkb_state;
 
     /* Idle inhibitor. */
     struct zwp_idle_inhibit_manager_v1 *idle_manager;
@@ -297,14 +305,93 @@ static void handle_key(app *a, uint32_t key, uint32_t state)
 static void keyboard_keymap(void *data, struct wl_keyboard *kb,
                             uint32_t format, int32_t fd, uint32_t size)
 {
-    (void)data;
+    app *a = data;
     (void)kb;
-    /* The keymap is only needed for text input, which a visualizer has
-     * none of. Keys are interpreted as keysyms directly. */
-    if (fd >= 0)
-        close(fd);
-    (void)format;
-    (void)size;
+
+    /* The keymap translates raw keycodes to keysyms; without it, "q" would
+     * mean whatever keycode 24 happens to be on this layout. */
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+        log_warn("keyboard: unsupported keymap format %u", format);
+        if (fd >= 0)
+            close(fd);
+        return;
+    }
+
+    char *map = malloc(size + 1);
+    if (!map) {
+        if (fd >= 0)
+            close(fd);
+        return;
+    }
+
+    {
+        struct stat st;
+        if (fstat(fd, &st) == 0)
+            log_debug("keymap fd %d: size %lld", fd, (long long)st.st_size);
+    }
+
+    /* The keymap fd is a memfd; read it fully. Reset the offset first: the
+     * fd arrives shared and some stacks hand it over with the file position
+     * already at the end. */
+    if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
+        log_debug("keymap: lseek failed: %s", strerror(errno));
+
+    size_t done = 0;
+    while (done < size) {
+        ssize_t got = read(fd, map + done, size - done);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            log_error("keyboard: keymap read failed: %s", strerror(errno));
+            free(map);
+            close(fd);
+            return;
+        }
+        if (got == 0)
+            break;
+        done += (size_t)got;
+    }
+    close(fd);
+
+    if (done != size) {
+        log_error("keyboard: short keymap read (%zu of %u)", done, size);
+        free(map);
+        return;
+    }
+    map[size] = '\0';
+
+    if (!a->xkb_context)
+        a->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!a->xkb_context) {
+        log_error("keyboard: xkb_context_new failed");
+        free(map);
+        return;
+    }
+
+    struct xkb_keymap *keymap =
+        xkb_keymap_new_from_string(a->xkb_context, map,
+                                   XKB_KEYMAP_FORMAT_TEXT_V1,
+                                   XKB_KEYMAP_COMPILE_NO_FLAGS);
+    free(map);
+
+    if (!keymap) {
+        log_error("keyboard: keymap compile failed");
+        return;
+    }
+
+    struct xkb_state *state = xkb_state_new(keymap);
+    if (!state) {
+        log_error("keyboard: xkb_state_new failed");
+        xkb_keymap_unref(keymap);
+        return;
+    }
+
+    xkb_keymap_unref(a->xkb_keymap);
+    xkb_state_unref(a->xkb_state);
+    a->xkb_keymap = keymap;
+    a->xkb_state = state;
+
+    log_info("keyboard: keymap installed");
 }
 
 static void keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
@@ -323,10 +410,26 @@ static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
 static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
                          uint32_t time, uint32_t key, uint32_t state)
 {
+    app *a = data;
     (void)serial; (void)time; (void)kb;
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
-        log_debug("key: keysym %u", key);
-    handle_key((app *)data, key, state);
+
+    /* wl_keyboard delivers a raw keycode, not a keysym. Translate through
+     * the keymap; without a keymap yet (or on an unmapped keycode) fall
+     * back to passing the keycode through, which at least keeps q/Esc
+     * working on the common US layout where they coincide... they do not,
+     * so an untranslated press is simply ignored. */
+    xkb_keysym_t keysym = XKB_KEY_NoSymbol;
+    if (a->xkb_state)
+        keysym = xkb_state_key_get_one_sym(a->xkb_state, key);
+
+    /* Always logged: a visualizer sees few keys, and input problems are
+     * the hardest thing to diagnose from a log that stays silent. */
+    log_info("key: keycode %u keysym %u state %u", key, (unsigned)keysym, state);
+
+    if (keysym == XKB_KEY_NoSymbol)
+        return;
+
+    handle_key(a, keysym, state);
 }
 
 static void keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
@@ -1165,6 +1268,10 @@ static void app_destroy(app *a)
         wp_fractional_scale_manager_v1_destroy(a->fractional_manager);
     if (a->idle_manager)
         zwp_idle_inhibit_manager_v1_destroy(a->idle_manager);
+
+    xkb_state_unref(a->xkb_state);
+    xkb_keymap_unref(a->xkb_keymap);
+    xkb_context_unref(a->xkb_context);
 
     g_app = NULL;
 }
