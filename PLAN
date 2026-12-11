@@ -168,6 +168,17 @@ The working sequence is: commit an empty surface to start the configure
 sequence, dispatch until configured, render and swap one frame, then
 register the frame callback *before* each commit.
 
+### 5. niri throttles frame callbacks for unpainted surfaces to ~1 Hz
+
+A milkdrop window on a background workspace renders at 1-2 fps. This is
+niri's power saving, not an app bug: niri sends frame callbacks at most
+once per refresh for surfaces it paints, and falls back to a ~1 Hz timer
+(`FRAME_CALLBACK_THROTTLE = 995ms` in niri's niri.rs) for surfaces it
+is not painting (background workspaces, locked session, monitors off).
+Verified against a minimal EGL client on the same compositor: same rate.
+Consequence for debugging: measure fps only while the window is on the
+active workspace, or every pacing measurement is meaningless.
+
 ## Build order
 
 1. EGL + xdg-shell window + static projectM render, no audio.
