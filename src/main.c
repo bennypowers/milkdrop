@@ -413,14 +413,13 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     app *a = data;
     (void)serial; (void)time; (void)kb;
 
-    /* wl_keyboard delivers a raw keycode, not a keysym. Translate through
-     * the keymap; without a keymap yet (or on an unmapped keycode) fall
-     * back to passing the keycode through, which at least keeps q/Esc
-     * working on the common US layout where they coincide... they do not,
-     * so an untranslated press is simply ignored. */
+    /* wl_keyboard delivers the raw kernel keycode; xkbcommon keycodes are
+     * kernel + 8. Translating without the offset maps every key to
+     * whatever sits eight positions earlier in the map: f became p,
+     * n became backtick, arrows became F-keys. */
     xkb_keysym_t keysym = XKB_KEY_NoSymbol;
     if (a->xkb_state)
-        keysym = xkb_state_key_get_one_sym(a->xkb_state, key);
+        keysym = xkb_state_key_get_one_sym(a->xkb_state, key + 8);
 
     /* Always logged: a visualizer sees few keys, and input problems are
      * the hardest thing to diagnose from a log that stays silent. */
