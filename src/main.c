@@ -2168,6 +2168,12 @@ static void refresh_browser_model(app *a, bool reset_scroll)
     GtkSelectionModel *sel = build_preset_selection(query, favourites_only);
     gtk_grid_view_set_model(GTK_GRID_VIEW(a->browser_view), sel);
 
+    /* Rebuilding destroys every cell; drop pending thumbnail references
+     * whose widgets just died (the weak refs in the hash make this
+     * belt-and-braces, but stale keys would only leak entries). */
+    if (a->browser_pending_thumbs)
+        g_hash_table_remove_all(a->browser_pending_thumbs);
+
     if (a->browser_stack)
         gtk_stack_set_visible_child_name(
             GTK_STACK(a->browser_stack),
@@ -2204,11 +2210,12 @@ static void on_tile_heart_toggled(GtkToggleButton *button, gpointer user_data)
     favourites_toggle(g_app, path);
 }
 
-/* Widgets to update when a pending thumbnail lands, keyed by preset path. */
-typedef struct {
-    GtkWidget *picture;
-    GtkWidget *placeholder;
-} thumb_cell;
+/* Widgets to update when a pending thumbnail lands, keyed by preset path.
+ * The picture is held as a weak reference: a model rebuild (every search
+ * keystroke) destroys the cells, and a raw pointer would be a use-after-
+ * free by the time the generation callback fires. The placeholder is a
+ * sibling of the picture in the same item box, so it lives and dies with
+ * it and is reached through data on the picture. */
 
 /* Generation happens inside the render callback, so widget updates are
  * deferred to an idle like every other UI side effect. The bound-path
@@ -2219,20 +2226,24 @@ static gboolean thumb_update_idle(gpointer user_data)
     char *path = user_data;
     app *a = g_app;
     if (a && a->browser_pending_thumbs) {
-        thumb_cell *cell =
-            g_hash_table_lookup(a->browser_pending_thumbs, path);
-        if (cell) {
-            const char *bound = g_object_get_data(
-                G_OBJECT(cell->picture), "bound-path");
-            if (bound && strcmp(bound, path) == 0) {
-                char *cache = thumb_gen_cache_path(a->thumbs, path);
-                if (cache) {
-                    log_debug("thumb: updated bound cell for %s", path);
-                    gtk_picture_set_filename(GTK_PICTURE(cell->picture),
-                                             cache);
-                    gtk_widget_set_visible(cell->placeholder, FALSE);
-                    g_free(cache);
+        GWeakRef *wr = g_hash_table_lookup(a->browser_pending_thumbs, path);
+        if (wr) {
+            GtkWidget *picture = g_weak_ref_get(wr);
+            if (picture) {
+                const char *bound = g_object_get_data(
+                    G_OBJECT(picture), "bound-path");
+                GtkWidget *placeholder = g_object_get_data(
+                    G_OBJECT(picture), "placeholder");
+                if (bound && strcmp(bound, path) == 0) {
+                    char *cache = thumb_gen_cache_path(a->thumbs, path);
+                    if (cache) {
+                        log_debug("thumb: updated bound cell for %s", path);
+                        gtk_picture_set_filename(GTK_PICTURE(picture), cache);
+                        gtk_widget_set_visible(placeholder, FALSE);
+                        g_free(cache);
+                    }
                 }
+                g_object_unref(picture);
             }
             /* One-shot: on a later bind the cache hit path takes over. */
             g_hash_table_remove(a->browser_pending_thumbs, path);
@@ -2287,6 +2298,7 @@ static void browser_factory_setup(GtkSignalListItemFactory *factory,
     gtk_overlay_set_child(GTK_OVERLAY(overlay), picture);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), placeholder);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), heart);
+    g_object_set_data(G_OBJECT(picture), "placeholder", placeholder);
 
     GtkWidget *name = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(name), 0.0);
@@ -2353,14 +2365,14 @@ static void browser_factory_bind(GtkSignalListItemFactory *factory,
              * placeholder for the real image when it lands. */
             if (!a->browser_pending_thumbs)
                 a->browser_pending_thumbs = g_hash_table_new_full(
-                    g_str_hash, g_str_equal, g_free, g_free);
+                    g_str_hash, g_str_equal, g_free,
+                    (GDestroyNotify)g_weak_ref_clear);
             g_object_set_data_full(G_OBJECT(picture), "bound-path",
                                    g_strdup(path), g_free);
-            thumb_cell *cell = g_new(thumb_cell, 1);
-            cell->picture = picture;
-            cell->placeholder = placeholder;
+            GWeakRef *wr = g_new0(GWeakRef, 1);
+            g_weak_ref_init(wr, picture);
             g_hash_table_replace(a->browser_pending_thumbs,
-                                 g_strdup(path), cell);
+                                 g_strdup(path), wr);
         }
     } else {
         gtk_picture_set_filename(GTK_PICTURE(picture), NULL);
