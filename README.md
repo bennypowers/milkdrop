@@ -1,7 +1,8 @@
 ![milkdrop](screenshot.png)
 
-> [!TIP]
-> Press `r` for a random preset, or just let it play.
+> [!INFO]
+> Uses [projectM](https://github.com/projectM-visualizer/projectm). They did the 
+> hard work, give them a star.
 
 # milkdrop
 
