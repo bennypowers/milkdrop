@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-tests:
+    name: unit tests (${{ matrix.sanitizer && format('{0}', matrix.sanitizer) || 'plain' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["", "address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMILKDROP_BUILD_APP=OFF
+          -DMILKDROP_TESTS=ON
+          "-DMILKDROP_SANITIZERS=${{ matrix.sanitizer }}"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+        env:
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+
+  build:
+    name: full build (GTK4 + projectM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build git \
+            libgtk-4-dev libadwaita-1-dev \
+            libpipewire-0.3-dev libegl1-mesa-dev
+
+      - name: Build and install projectM
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/projectM-visualizer/projectm.git /tmp/projectm
+          cmake -S /tmp/projectm -B /tmp/projectm-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          sudo cmake --install /tmp/projectm-build
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Smoke test
+        run: |
+          ./build/milkdrop --help > /dev/null
+          ./build/milkdrop --list | tail -1
