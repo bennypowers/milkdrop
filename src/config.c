@@ -23,6 +23,7 @@ void config_set_defaults(milkdrop_config *cfg)
     cfg->idle_inhibit = true;
     cfg->fullscreen = false;
     cfg->autohide = true;
+    cfg->resume_last = true;
 
     /* The directories the plan calls for, both optional; a missing one is
      * skipped at scan time. */
@@ -112,6 +113,8 @@ static void apply_line(milkdrop_config *cfg, char *line)
         cfg->fullscreen = parse_bool(value);
     } else if (strcmp(key, "autohide") == 0) {
         cfg->autohide = parse_bool(value);
+    } else if (strcmp(key, "resume_last") == 0) {
+        cfg->resume_last = parse_bool(value);
     } else {
         log_debug("config: ignoring unknown key \"%s\"", key);
     }

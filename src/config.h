@@ -28,6 +28,7 @@ typedef struct {
     bool idle_inhibit;      /* Hold an idle inhibitor while audio plays. */
     bool fullscreen;        /* Start fullscreen. */
     bool autohide;          /* Auto-hide the header bar when idle. */
+    bool resume_last;       /* Resume the last preset on launch; false = random. */
 } milkdrop_config;
 
 /* Load config from `path`. Missing file is not an error: defaults are

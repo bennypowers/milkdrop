@@ -804,10 +804,10 @@ static void state_add_recent(const char *path)
 static void load_current_preset(app *a)
 {
     unsigned seed = (unsigned)(monotonic_seconds() * 1000.0);
-    char *restored = state_load_current();
+    char *restored = a->config.resume_last ? state_load_current() : NULL;
     const char *path = NULL;
 
-    /* Resume the last preset when it is still part of the playlist. */
+    /* Resume the last preset when asked to and it is still in the playlist. */
     if (restored && restored[0]) {
         str_list_shuffle(&a->playlist.shuffled, seed);
         a->playlist.use_shuffle = true;
@@ -820,7 +820,13 @@ static void load_current_preset(app *a)
     if (!path) {
         free(restored);
         restored = NULL;
-        path = preset_playlist_first(&a->playlist, seed);
+        if (a->config.resume_last) {
+            path = preset_playlist_first(&a->playlist, seed);
+        } else {
+            str_list_shuffle(&a->playlist.shuffled, seed);
+            a->playlist.use_shuffle = true;
+            path = preset_playlist_random(&a->playlist, seed);
+        }
     }
 
     if (!path) {
@@ -1416,6 +1422,15 @@ static void on_autohide_toggled(GObject *row, GParamSpec *pspec, gpointer user_d
     config_set_value(a->config_path, "autohide", a->autohide ? "true" : "false");
 }
 
+static void on_resume_last_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->config.resume_last = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    config_set_value(a->config_path, "resume_last",
+                     a->config.resume_last ? "true" : "false");
+}
+
 static void show_preferences(app *a)
 {
     AdwPreferencesDialog *dlg = ADW_PREFERENCES_DIALOG(adw_preferences_dialog_new());
@@ -1436,6 +1451,22 @@ static void show_preferences(app *a)
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(group));
+
+    GtkWidget *playback = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(playback), "Playback");
+
+    GtkWidget *resume_row = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(resume_row),
+                                  "Resume last preset");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(resume_row),
+                                "Start where you left off; when off, launch on a random preset");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(resume_row), a->config.resume_last);
+    g_signal_connect(resume_row, "notify::active",
+                     G_CALLBACK(on_resume_last_toggled), a);
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(playback), resume_row);
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                             ADW_PREFERENCES_GROUP(playback));
     adw_preferences_dialog_add(dlg, ADW_PREFERENCES_PAGE(page));
 
     adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
