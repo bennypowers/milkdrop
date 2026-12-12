@@ -2440,6 +2440,13 @@ static void on_browser_clicked(GtkButton *button, gpointer user_data)
     show_preset_browser((app *)user_data);
 }
 
+/* The dialog outlives the button, so it can serve as the user_data. */
+static void on_browser_close_clicked(GtkButton *button, gpointer dialog)
+{
+    (void)button;
+    adw_dialog_close(ADW_DIALOG(dialog));
+}
+
 static void show_preset_browser(app *a)
 {
     AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
@@ -2467,6 +2474,14 @@ static void show_preset_browser(app *a)
 
     gtk_box_append(GTK_BOX(toolbar), search);
     gtk_box_append(GTK_BOX(toolbar), filter);
+
+    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_set_tooltip_text(close, "Close");
+    gtk_widget_add_css_class(close, "flat");
+    g_signal_connect(close, "clicked", G_CALLBACK(on_browser_close_clicked),
+                     dialog);
+    gtk_box_append(GTK_BOX(toolbar), close);
+
     gtk_box_append(GTK_BOX(box), toolbar);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
