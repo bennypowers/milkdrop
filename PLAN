@@ -7,6 +7,18 @@ was accepted for class 9 in Australia — verify what those goods are before
 shipping the name. Descriptive use ("plays MilkDrop-compatible presets") is
 safe regardless. Avoid "Winamp" entirely.
 
+> **Shell update (commit cec0fd8):** the window shell was converted from raw
+> wayland-client/EGL/xkbcommon to **GTK4 + libadwaita** — a transparent,
+> auto-hiding Cavalier-style header bar (hamburger left, close right) with a
+> Preferences/Shortcuts/About/Quit menu. The dependency and architecture notes
+> below that mention wayland-client, EGL, wl_egl_window, xdg-decoration,
+> viewporter, fractional-scale, and idle-inhibit describe the pre-conversion
+> design; GTK4 now supplies the window, GL context (GtkGLArea, GLES 3.2),
+> input, scaling, and CSD. The projectM / blit / audio / preset / crossfade /
+> control-socket core is unchanged. The "EGL yields GLES, not desktop GL"
+> finding and the niri frame-throttling finding below still apply. Idle-inhibit
+> was dropped (GTK4 exposes no API for it).
+
 ## What it is
 
 A single-purpose, standalone music visualizer:
