@@ -58,6 +58,7 @@ jobs:
             https://github.com/projectM-visualizer/projectm.git /tmp/projectm
           cmake -S /tmp/projectm -B /tmp/projectm-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build /tmp/projectm-build
           sudo cmake --install /tmp/projectm-build
 
       - name: Configure and build
