@@ -20,7 +20,6 @@ typedef struct {
     str_list preset_dirs;   /* Directories to scan for presets. */
     str_list texture_dirs;  /* Directories searched for preset textures. */
     scaling_mode scaling;
-    int fps_cap;            /* 0 == uncapped, driven by frame callbacks. */
     int mesh_size;          /* 0 == projectM default. */
     float beat_sensitivity; /* Passed to projectm_set_beat_sensitivity. */
     double preset_duration; /* Auto-advance interval in seconds; 0 disables. */

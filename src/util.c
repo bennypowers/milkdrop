@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "util.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -217,8 +216,3 @@ bool is_directory(const char *path)
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
-
-/* Keep the ctype use honest: this file needs <ctype.h> for tolower in
- * preset scanning, which lives in presets.c. Unused here, so drop the
- * dependency to keep warnings quiet under -Wextra. */
-__attribute__((unused)) static int util_ctype_marker(void) { return 0; }

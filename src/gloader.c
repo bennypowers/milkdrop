@@ -139,8 +139,9 @@ bool gl_load_app_functions(void)
     LOAD(p_glReadPixels, PFN_glReadPixels, "glReadPixels");
     LOAD(p_glTexParameteri, PFN_glTexParameteri, "glTexParameteri");
 
-    /* Optional: only needed for the VBO-based fullscreen triangle. We fall
-     * back to a legacy attribute setup when these are absent. */
+    /* Optional: needed only for the VBO-based fullscreen triangle. Without
+     * them setup_blit leaves has_vbo false and the blit draws nothing (black
+     * frame) rather than crashing; every GLES 3 stack provides them. */
     LOAD_OPTIONAL(p_glGenBuffers, PFN_glGenBuffers, "glGenBuffers");
     LOAD_OPTIONAL(p_glBindBuffer, PFN_glBindBuffer, "glBindBuffer");
     LOAD_OPTIONAL(p_glBufferData, PFN_glBufferData, "glBufferData");

@@ -73,6 +73,13 @@ static void scan_dir_recursive(preset_playlist *playlist, const char *dir, int d
 
 size_t preset_playlist_scan(preset_playlist *playlist, const str_list *dirs)
 {
+    /* A rescan replaces the playlist; it does not append to it. (Freeing
+     * also releases the previous items, so rescanning cannot leak.) */
+    str_list_free(&playlist->paths);
+    str_list_free(&playlist->shuffled);
+    str_list_init(&playlist->paths);
+    str_list_init(&playlist->shuffled);
+
     for (size_t i = 0; i < dirs->count; i++) {
         char *expanded = expand_tilde(dirs->items[i]);
         if (!expanded)
@@ -88,10 +95,6 @@ size_t preset_playlist_scan(preset_playlist *playlist, const str_list *dirs)
         scan_dir_recursive(playlist, expanded, 0);
         free(expanded);
     }
-
-    playlist->shuffled.count = 0;
-    playlist->shuffled.capacity = 0;
-    playlist->shuffled.items = NULL;
 
     /* Copy the paths by value. str_list_free frees every item, so sharing
      * the items array between two lists would double-free on teardown. */
@@ -184,7 +187,15 @@ const char *preset_playlist_first(preset_playlist *playlist, unsigned seed)
     playlist->use_shuffle = true;
     str_list_shuffle(&playlist->shuffled, seed);
     playlist->index = 0;
-    return preset_playlist_next(playlist);
+
+    /* Return element 0 directly: going through preset_playlist_next would
+     * advance to index 1 and silently skip the first entry. */
+    if (playlist->shuffled.count == 0)
+        return NULL;
+
+    const char *path = playlist->shuffled.items[0];
+    snprintf(playlist->current, sizeof(playlist->current), "%s", path);
+    return path;
 }
 
 const char *preset_playlist_set(preset_playlist *playlist, const char *path)

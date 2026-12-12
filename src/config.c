@@ -15,7 +15,6 @@ void config_set_defaults(milkdrop_config *cfg)
     str_list_init(&cfg->texture_dirs);
 
     cfg->scaling = SCALING_FIT;
-    cfg->fps_cap = 0;
     cfg->mesh_size = 0;
     cfg->beat_sensitivity = 1.0f;
     cfg->preset_duration = 0.0;
@@ -64,13 +63,15 @@ static void apply_line(milkdrop_config *cfg, char *line)
 
     *eq = '\0';
     char *key = trim(line);
-    char *value = trim(eq + 1);
+    char *value = eq + 1;
 
-    /* Strip an inline comment, but only outside quotes. Config values here
-     * are paths and numbers, so a simple rule is enough. */
+    /* Strip an inline comment, then trim: "fill # why" has to end up as
+     * "fill", not "fill   ". Values are paths and numbers; a literal '#'
+     * inside a path is not supported. */
     char *hash = strchr(value, '#');
     if (hash)
         *hash = '\0';
+    value = trim(value);
 
     if (*key == '\0')
         return;
@@ -90,10 +91,6 @@ static void apply_line(milkdrop_config *cfg, char *line)
             cfg->scaling = SCALING_INTEGER;
         else
             log_warn("config: unknown scaling mode \"%s\"", value);
-    } else if (strcmp(key, "fps_cap") == 0) {
-        cfg->fps_cap = atoi(value);
-        if (cfg->fps_cap < 0)
-            cfg->fps_cap = 0;
     } else if (strcmp(key, "mesh_size") == 0) {
         cfg->mesh_size = atoi(value);
         if (cfg->mesh_size < 0)
@@ -149,7 +146,9 @@ bool config_load(milkdrop_config *cfg, const char *path)
     return true;
 }
 
-/* Create every missing component of `path`'s directory (mkdir -p). */
+/* Create every missing parent component of `path` (mkdir -p of the
+ * dirname). The final component is the file itself and must not be
+ * created as a directory. */
 static bool make_parent_dir(const char *path)
 {
     char *copy = strdup(path);
@@ -165,8 +164,7 @@ static bool make_parent_dir(const char *path)
             *p = '/';
         }
     }
-    if (mkdir(copy, 0755) != 0 && errno != EEXIST)
-        ok = false;
+    /* Deliberately no final mkdir(copy, ...). */
 
     free(copy);
     return ok;
@@ -222,17 +220,36 @@ bool config_set_value(const char *path, const char *key, const char *value)
 
     make_parent_dir(expanded);
 
-    FILE *f = fopen(expanded, "w");
+    /* Write to a sibling temp file and rename: a crash or full disk mid-write
+     * must not leave a half-written config behind. */
+    char *tmp = malloc(strlen(expanded) + sizeof(".tmp"));
+    if (!tmp) {
+        free(out);
+        free(expanded);
+        return false;
+    }
+    snprintf(tmp, strlen(expanded) + sizeof(".tmp"), "%s.tmp", expanded);
+
+    FILE *f = fopen(tmp, "w");
     if (!f) {
-        log_warn("config: cannot write %s: %s", expanded, strerror(errno));
+        log_warn("config: cannot write %s: %s", tmp, strerror(errno));
+        free(tmp);
         free(out);
         free(expanded);
         return false;
     }
     size_t written = fwrite(out, 1, out_len, f);
-    fclose(f);
+    int fc_err = fclose(f);
+
+    bool ok = written == out_len && fc_err == 0 &&
+              rename(tmp, expanded) == 0;
+    if (!ok)
+        log_warn("config: failed to update %s: %s", expanded, strerror(errno));
+    remove(tmp);
+
+    free(tmp);
     free(out);
     free(expanded);
 
-    return written == out_len;
+    return ok;
 }
