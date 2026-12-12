@@ -1929,6 +1929,8 @@ static void show_preferences(app *a)
 
     GtkWidget *page = adw_preferences_page_new();
     adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page), "General");
+    adw_preferences_page_set_icon_name(ADW_PREFERENCES_PAGE(page),
+                                       "preferences-system-symbolic");
 
     GtkWidget *group = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Interface");
@@ -1962,6 +1964,8 @@ static void show_preferences(app *a)
     /* ---- Visualizer page ---- */
     GtkWidget *viz = adw_preferences_page_new();
     adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(viz), "Visualizer");
+    adw_preferences_page_set_icon_name(ADW_PREFERENCES_PAGE(viz),
+                                       "applications-graphics-symbolic");
 
     GtkWidget *mesh_group = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(mesh_group),
