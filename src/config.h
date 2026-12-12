@@ -27,6 +27,19 @@ typedef struct {
     bool fullscreen;        /* Start fullscreen. */
     bool autohide;          /* Auto-hide the header bar when idle. */
     bool resume_last;       /* Resume the last preset on launch; false = random. */
+
+    /* Visualizer settings, all defaulting to projectM's own defaults so
+     * behaviour is unchanged unless the user tweaks them. */
+    bool hard_cuts;             /* Beat-triggered instant preset switches. */
+    double hard_cut_duration;   /* Min seconds between hard cuts. */
+    float hard_cut_sensitivity; /* Beat volume delta that triggers one. */
+    bool aspect_correction;     /* Correct for non-square pixels. */
+    bool preset_start_clean;    /* Start presets on a blank canvas. */
+    int fps;                    /* Frame cap; 0 = unlimited. */
+    float texel_offset_x;       /* Texture sampling offset, in texels. */
+    float texel_offset_y;
+    float easter_egg;           /* Waveform spread sigma; must be > 0. */
+    bool mouse_events;          /* Forward pointer to projectM touch API. */
 } milkdrop_config;
 
 /* Load config from `path`. Missing file is not an error: defaults are

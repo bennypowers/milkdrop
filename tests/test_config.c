@@ -53,6 +53,16 @@ static void test_defaults(void)
     CHECK(cfg.autohide);
     CHECK(cfg.resume_last);
     CHECK(cfg.sink_override[0] == '\0');
+    CHECK(!cfg.hard_cuts);
+    CHECK(cfg.hard_cut_duration == 20.0);
+    CHECK(cfg.hard_cut_sensitivity == 2.0f);
+    CHECK(cfg.aspect_correction);
+    CHECK(!cfg.preset_start_clean);
+    CHECK(cfg.fps == 0);
+    CHECK(cfg.texel_offset_x == 0.0f);
+    CHECK(cfg.texel_offset_y == 0.0f);
+    CHECK(cfg.easter_egg == 1.0f);
+    CHECK(cfg.mouse_events);
     CHECK(cfg.preset_dirs.count >= 2);
     CHECK(is_directory(cfg.preset_dirs.items[0]) ||
           cfg.preset_dirs.items[0][0] == '~'); /* default, may not exist */
@@ -75,6 +85,16 @@ static void test_parse(void)
                  "fullscreen=yes\n"
                  "autohide=off\n"
                  "resume_last=0\n"
+                 "hard_cuts=true\n"
+                 "hard_cut_duration=45\n"
+                 "hard_cut_sensitivity=3.5\n"
+                 "aspect_correction=off\n"
+                 "preset_start_clean=yes\n"
+                 "fps=60\n"
+                 "texel_offset_x=0.5\n"
+                 "texel_offset_y=0.25\n"
+                 "easter_egg=2\n"
+                 "mouse_events=off\n"
                  "unknown_key=whatever\n"
                  "bogus line without equals\n");
 
@@ -91,6 +111,16 @@ static void test_parse(void)
     CHECK(cfg.fullscreen);
     CHECK(!cfg.autohide);
     CHECK(!cfg.resume_last);
+    CHECK(cfg.hard_cuts);
+    CHECK(cfg.hard_cut_duration == 45.0);
+    CHECK(cfg.hard_cut_sensitivity == 3.5f);
+    CHECK(!cfg.aspect_correction);
+    CHECK(cfg.preset_start_clean);
+    CHECK(cfg.fps == 60);
+    CHECK(cfg.texel_offset_x == 0.5f);
+    CHECK(cfg.texel_offset_y == 0.25f);
+    CHECK(cfg.easter_egg == 2.0f);
+    CHECK(!cfg.mouse_events);
 
     str_list_free(&cfg.preset_dirs);
     str_list_free(&cfg.texture_dirs);
@@ -101,7 +131,11 @@ static void test_parse_clamps(void)
     write_config("config",
                  "scaling=nonsense\n"
                  "mesh_size=-5\n"
-                 "preset_duration=-1\n");
+                 "preset_duration=-1\n"
+                 "fps=-30\n"
+                 "hard_cut_duration=-2\n"
+                 "hard_cut_sensitivity=-1\n"
+                 "easter_egg=0\n");
 
     char *path = config_path("config");
     milkdrop_config cfg;
@@ -111,6 +145,10 @@ static void test_parse_clamps(void)
     CHECK(cfg.scaling == SCALING_FIT); /* unknown keeps default */
     CHECK(cfg.mesh_size == 0);
     CHECK(cfg.preset_duration == 0.0);
+    CHECK(cfg.fps == 0);
+    CHECK(cfg.hard_cut_duration == 0.0);
+    CHECK(cfg.hard_cut_sensitivity == 0.0f);
+    CHECK(cfg.easter_egg == 1.0f); /* must stay > 0 */
 
     str_list_free(&cfg.preset_dirs);
     str_list_free(&cfg.texture_dirs);

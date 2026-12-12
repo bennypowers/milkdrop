@@ -96,6 +96,7 @@ typedef struct {
     /* Timing. */
     double start_time;
     double last_idle_frame;
+    double last_capped_frame; /* pacing for the user-configured fps cap */
     uint64_t frame_count;
 
     /* Header bar auto-hide state. */
@@ -104,6 +105,14 @@ typedef struct {
     double last_interaction;  /* monotonic seconds of the last input */
     bool want_hide;           /* pointer left the render area */
     bool pointer_over_header; /* pointer is over the header bar */
+
+    /* Pointer -> projectM touch forwarding. mouse_down tracks the left
+     * button so motion events can drag the spawned waveform. */
+    bool mouse_down;
+
+    /* Preset lock is session state (not persisted); held here so a toggle
+     * made before GL init still applies once projectM exists. */
+    bool preset_locked;
 
     /* Lifecycle. */
     volatile bool quit;
@@ -1311,6 +1320,21 @@ static bool app_init_gl(app *a)
     if (a->config.preset_duration > 0.0)
         projectm_set_preset_duration(a->projectm, a->config.preset_duration);
 
+    projectm_set_hard_cut_enabled(a->projectm, a->config.hard_cuts);
+    projectm_set_hard_cut_duration(a->projectm, a->config.hard_cut_duration);
+    projectm_set_hard_cut_sensitivity(a->projectm,
+                                      a->config.hard_cut_sensitivity);
+    projectm_set_aspect_correction(a->projectm, a->config.aspect_correction);
+    projectm_set_preset_start_clean(a->projectm, a->config.preset_start_clean);
+    projectm_set_texel_offset(a->projectm, a->config.texel_offset_x,
+                              a->config.texel_offset_y);
+    if (a->config.easter_egg > 0.0f)
+        projectm_set_easter_egg(a->projectm, a->config.easter_egg);
+    if (a->config.fps > 0)
+        projectm_set_fps(a->projectm, a->config.fps);
+    if (a->preset_locked)
+        projectm_set_preset_locked(a->projectm, true);
+
     apply_reshape(a);
 
     if (!setup_blit(a)) {
@@ -1468,6 +1492,59 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
     }
 }
 
+/* Map a pointer position in GL-area coordinates to projectM's touch space:
+ * normalized 0..1 with y measured from the bottom (same convention as
+ * projectM's SDL test UI). Returns false when forwarding is disabled or
+ * projectM is not up yet. */
+static bool pointer_normalized(app *a, gdouble x, gdouble y,
+                               float *nx, float *ny)
+{
+    if (!a->init_done || !a->projectm || !a->config.mouse_events)
+        return false;
+
+    int w = gtk_widget_get_width(a->glarea);
+    int h = gtk_widget_get_height(a->glarea);
+    if (w <= 0 || h <= 0)
+        return false;
+
+    *nx = (float)(x / (double)w);
+    *ny = (float)(1.0 - y / (double)h);
+    return true;
+}
+
+/* Clicks spawn / destroy touch waveforms; drags move them. Mirrors
+ * projectM's SDL UI: left press spawns (pressure stays 0 for a mouse, type
+ * defaults to random), right press destroys at the position. */
+static void on_gl_pressed(GtkGestureClick *gesture, gint n_press,
+                          gdouble x, gdouble y, gpointer user_data)
+{
+    (void)n_press;
+    app *a = user_data;
+    guint button = gtk_gesture_single_get_current_button(
+        GTK_GESTURE_SINGLE(gesture));
+
+    float nx, ny;
+    if (button == GDK_BUTTON_SECONDARY) {
+        if (pointer_normalized(a, x, y, &nx, &ny))
+            projectm_touch_destroy(a->projectm, nx, ny);
+        return;
+    }
+
+    a->mouse_down = true;
+    if (pointer_normalized(a, x, y, &nx, &ny))
+        projectm_touch(a->projectm, nx, ny, 0, PROJECTM_TOUCH_TYPE_RANDOM);
+}
+
+static void on_gl_released(GtkGestureClick *gesture, gint n_press,
+                           gdouble x, gdouble y, gpointer user_data)
+{
+    (void)n_press; (void)x; (void)y;
+    app *a = user_data;
+    if (gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)) ==
+        GDK_BUTTON_PRIMARY)
+        a->mouse_down = false;
+}
+
 /* Pointer over the render area: show the header bar and reset the idle
  * timer. Leaving it only flags a pending hide; the tick decides, so moving
  * onto the header bar does not flicker it away. */
@@ -1483,8 +1560,16 @@ static void on_area_enter(GtkEventControllerMotion *c, gdouble x, gdouble y,
 static void on_area_motion(GtkEventControllerMotion *c, gdouble x, gdouble y,
                            gpointer user_data)
 {
-    (void)c; (void)x; (void)y;
-    touch_header((app *)user_data);
+    (void)c;
+    app *a = user_data;
+    touch_header(a);
+
+    /* Drag the spawned waveform while the left button is held. */
+    if (a->mouse_down) {
+        float nx, ny;
+        if (pointer_normalized(a, x, y, &nx, &ny))
+            projectm_touch_drag(a->projectm, nx, ny, 0);
+    }
 }
 
 static void on_area_leave(GtkEventControllerMotion *c, gpointer user_data)
@@ -1534,7 +1619,18 @@ static gboolean on_tick(gpointer user_data)
         double silence = audio_capture_silence_seconds(&a->audio);
         bool slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
         if (!slow) {
-            gtk_widget_queue_draw(a->glarea);
+            /* With a user cap set, pace redraws to it; projectM's own fps
+             * value only feeds the constant presets see, it does not
+             * throttle anything. */
+            if (a->config.fps > 0) {
+                double interval = 1.0 / (double)a->config.fps;
+                if (now - a->last_capped_frame >= interval) {
+                    a->last_capped_frame = now;
+                    gtk_widget_queue_draw(a->glarea);
+                }
+            } else {
+                gtk_widget_queue_draw(a->glarea);
+            }
         } else {
             double interval = 1.0 / (double)IDLE_FPS;
             if (now - a->last_idle_frame >= interval) {
@@ -1593,9 +1689,243 @@ static void on_resume_last_toggled(GObject *row, GParamSpec *pspec, gpointer use
                      a->config.resume_last ? "true" : "false");
 }
 
+static void on_mouse_events_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->config.mouse_events = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    a->mouse_down = false;
+    if (!a->config.mouse_events && a->projectm)
+        projectm_touch_destroy_all(a->projectm);
+    config_set_value(a->config_path, "mouse_events",
+                     a->config.mouse_events ? "true" : "false");
+}
+
+/* Session state, not persisted: the lock only matters while the app runs. */
+static void on_preset_lock_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->preset_locked = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    if (a->projectm)
+        projectm_set_preset_locked(a->projectm, a->preset_locked);
+    log_info("preset lock: %s", a->preset_locked ? "on" : "off");
+}
+
+static void on_hard_cuts_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->config.hard_cuts = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    if (a->projectm)
+        projectm_set_hard_cut_enabled(a->projectm, a->config.hard_cuts);
+    config_set_value(a->config_path, "hard_cuts",
+                     a->config.hard_cuts ? "true" : "false");
+}
+
+static void on_aspect_correction_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->config.aspect_correction = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    if (a->projectm)
+        projectm_set_aspect_correction(a->projectm, a->config.aspect_correction);
+    config_set_value(a->config_path, "aspect_correction",
+                     a->config.aspect_correction ? "true" : "false");
+}
+
+static void on_preset_start_clean_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->config.preset_start_clean =
+        adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    if (a->projectm)
+        projectm_set_preset_start_clean(a->projectm, a->config.preset_start_clean);
+    config_set_value(a->config_path, "preset_start_clean",
+                     a->config.preset_start_clean ? "true" : "false");
+}
+
+static void on_mesh_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    int v = (int)gtk_spin_button_get_value(spin);
+    a->config.mesh_size = v;
+    if (a->projectm) {
+        projectm_set_mesh_size(a->projectm, (size_t)v, (size_t)v);
+        a->user_mesh_adjusted = true;
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", v);
+    config_set_value(a->config_path, "mesh_size", buf);
+}
+
+static void on_beat_sensitivity_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    float v = (float)gtk_spin_button_get_value(spin);
+    a->config.beat_sensitivity = v;
+    if (a->projectm)
+        projectm_set_beat_sensitivity(a->projectm, v);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.2f", v);
+    config_set_value(a->config_path, "beat_sensitivity", buf);
+}
+
+static void on_hard_cut_duration_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    double v = gtk_spin_button_get_value(spin);
+    a->config.hard_cut_duration = v;
+    if (a->projectm)
+        projectm_set_hard_cut_duration(a->projectm, v);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.1f", v);
+    config_set_value(a->config_path, "hard_cut_duration", buf);
+}
+
+static void on_hard_cut_sensitivity_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    float v = (float)gtk_spin_button_get_value(spin);
+    a->config.hard_cut_sensitivity = v;
+    if (a->projectm)
+        projectm_set_hard_cut_sensitivity(a->projectm, v);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.2f", v);
+    config_set_value(a->config_path, "hard_cut_sensitivity", buf);
+}
+
+static void on_fps_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    int v = (int)gtk_spin_button_get_value(spin);
+    a->config.fps = v;
+    if (a->projectm && v > 0)
+        projectm_set_fps(a->projectm, v);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", v);
+    config_set_value(a->config_path, "fps", buf);
+}
+
+static void on_texel_x_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    float v = (float)gtk_spin_button_get_value(spin);
+    a->config.texel_offset_x = v;
+    if (a->projectm) {
+        float y = a->config.texel_offset_y;
+        projectm_set_texel_offset(a->projectm, v, y);
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.2f", v);
+    config_set_value(a->config_path, "texel_offset_x", buf);
+}
+
+static void on_texel_y_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    float v = (float)gtk_spin_button_get_value(spin);
+    a->config.texel_offset_y = v;
+    if (a->projectm) {
+        float x = a->config.texel_offset_x;
+        projectm_set_texel_offset(a->projectm, x, v);
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.2f", v);
+    config_set_value(a->config_path, "texel_offset_y", buf);
+}
+
+static void on_easter_egg_value_changed(GtkSpinButton *spin, gpointer user_data)
+{
+    app *a = user_data;
+    float v = (float)gtk_spin_button_get_value(spin);
+    a->config.easter_egg = v;
+    if (a->projectm && v > 0.0f)
+        projectm_set_easter_egg(a->projectm, v);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.2f", v);
+    config_set_value(a->config_path, "easter_egg", buf);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Preferences row builders                                                  */
+/* ------------------------------------------------------------------------ */
+
+/* Switch row: sets `active` before connecting, so building the dialog never
+ * fires the toggle callback. */
+static GtkWidget *add_switch_row(GtkWidget *group, const char *title,
+                                 const char *subtitle, bool active,
+                                 GCallback on_toggled, gpointer user_data)
+{
+    GtkWidget *row = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    if (subtitle)
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+    adw_switch_row_set_active(ADW_SWITCH_ROW(row), active);
+    g_signal_connect(row, "notify::active", on_toggled, user_data);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+    return row;
+}
+
+/* Number row: an action row with a spin button suffix, clamped to
+ * [min, max]. Sets the initial value before connecting. Returns the spin. */
+static GtkWidget *add_number_row(GtkWidget *group, const char *title,
+                                 const char *subtitle, double min, double max,
+                                 double step, int digits, double value,
+                                 GCallback on_value, gpointer user_data)
+{
+    GtkWidget *row = adw_action_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    if (subtitle)
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+
+    GtkWidget *spin = gtk_spin_button_new_with_range(min, max, step);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), digits);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
+    gtk_widget_set_valign(spin, GTK_ALIGN_CENTER);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), spin);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+
+    g_signal_connect(spin, "value-changed", on_value, user_data);
+    return spin;
+}
+
 static void show_preferences(app *a)
 {
-    AdwPreferencesDialog *dlg = ADW_PREFERENCES_DIALOG(adw_preferences_dialog_new());
+    /* Live values when projectM is up, config values otherwise (the dialog
+     * can only be opened before the first frame in a race; either way the
+     * config is the source of truth until GL init applies it). */
+    size_t mw = 0, mh = 0;
+    if (a->projectm)
+        projectm_get_mesh_size(a->projectm, &mw, &mh);
+    double mesh = a->projectm ? (double)mw
+                              : (a->config.mesh_size > 0 ? a->config.mesh_size : 32);
+    double beat = a->projectm ? (double)projectm_get_beat_sensitivity(a->projectm)
+                              : (double)a->config.beat_sensitivity;
+    bool hard_cuts = a->projectm ? projectm_get_hard_cut_enabled(a->projectm)
+                                 : a->config.hard_cuts;
+    double hard_cut_duration =
+        a->projectm ? projectm_get_hard_cut_duration(a->projectm)
+                    : a->config.hard_cut_duration;
+    double hard_cut_sensitivity =
+        a->projectm ? (double)projectm_get_hard_cut_sensitivity(a->projectm)
+                    : (double)a->config.hard_cut_sensitivity;
+    bool aspect = a->projectm ? projectm_get_aspect_correction(a->projectm)
+                              : a->config.aspect_correction;
+    bool start_clean = a->projectm ? projectm_get_preset_start_clean(a->projectm)
+                                   : a->config.preset_start_clean;
+    bool locked = a->projectm ? projectm_get_preset_locked(a->projectm)
+                              : a->preset_locked;
+    float texel_x = a->config.texel_offset_x;
+    float texel_y = a->config.texel_offset_y;
+    if (a->projectm)
+        projectm_get_texel_offset(a->projectm, &texel_x, &texel_y);
+    double egg = a->projectm ? (double)projectm_get_easter_egg(a->projectm)
+                             : (double)a->config.easter_egg;
+
+    AdwPreferencesDialog *dlg =
+        ADW_PREFERENCES_DIALOG(adw_preferences_dialog_new());
 
     GtkWidget *page = adw_preferences_page_new();
     adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page), "General");
@@ -1603,33 +1933,100 @@ static void show_preferences(app *a)
     GtkWidget *group = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Interface");
 
-    GtkWidget *row = adw_switch_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Auto-hide header bar");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
-                                "Fade the header bar out when idle");
-    adw_switch_row_set_active(ADW_SWITCH_ROW(row), a->autohide);
-    g_signal_connect(row, "notify::active", G_CALLBACK(on_autohide_toggled), a);
+    add_switch_row(group, "Auto-hide header bar",
+                   "Fade the header bar out when idle", a->autohide,
+                   G_CALLBACK(on_autohide_toggled), a);
+    add_switch_row(group, "Pointer events",
+                   "Click and drag on the visualizer to spawn interactive "
+                   "waveforms; right-click removes one", a->config.mouse_events,
+                   G_CALLBACK(on_mouse_events_toggled), a);
 
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(group));
 
     GtkWidget *playback = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(playback), "Playback");
 
-    GtkWidget *resume_row = adw_switch_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(resume_row),
-                                  "Resume last preset");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(resume_row),
-                                "Start where you left off; when off, launch on a random preset");
-    adw_switch_row_set_active(ADW_SWITCH_ROW(resume_row), a->config.resume_last);
-    g_signal_connect(resume_row, "notify::active",
-                     G_CALLBACK(on_resume_last_toggled), a);
+    add_switch_row(playback, "Resume last preset",
+                   "Start where you left off; when off, launch on a random "
+                   "preset", a->config.resume_last,
+                   G_CALLBACK(on_resume_last_toggled), a);
+    add_switch_row(playback, "Lock current preset",
+                   "Hold the current preset; disables auto-advance",
+                   locked, G_CALLBACK(on_preset_lock_toggled), a);
 
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(playback), resume_row);
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(playback));
     adw_preferences_dialog_add(dlg, ADW_PREFERENCES_PAGE(page));
+
+    /* ---- Visualizer page ---- */
+    GtkWidget *viz = adw_preferences_page_new();
+    adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(viz), "Visualizer");
+
+    GtkWidget *mesh_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(mesh_group),
+                                    "Mesh and sampling");
+    add_number_row(mesh_group, "Mesh size", "Warp mesh resolution",
+                   16, 512, 16, 0, mesh,
+                   G_CALLBACK(on_mesh_value_changed), a);
+    add_switch_row(mesh_group, "Aspect correction",
+                   "Correct for non-square pixels (classic 4:3 look)",
+                   aspect, G_CALLBACK(on_aspect_correction_toggled), a);
+    add_number_row(mesh_group, "Texel offset X",
+                   "Texture sampling offset, in texels (MilkDrop uses 0.5)",
+                   -1.0, 1.0, 0.05, 2, texel_x,
+                   G_CALLBACK(on_texel_x_value_changed), a);
+    add_number_row(mesh_group, "Texel offset Y",
+                   "Texture sampling offset, in texels",
+                   -1.0, 1.0, 0.05, 2, texel_y,
+                   G_CALLBACK(on_texel_y_value_changed), a);
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(viz),
+                             ADW_PREFERENCES_GROUP(mesh_group));
+
+    GtkWidget *beat_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(beat_group),
+                                    "Audio reactivity");
+    add_number_row(beat_group, "Beat sensitivity",
+                   "How strongly the audio drives the visuals",
+                   0.1, 4.0, 0.1, 1, beat,
+                   G_CALLBACK(on_beat_sensitivity_value_changed), a);
+    add_switch_row(beat_group, "Hard cuts",
+                   "Switch presets instantly on strong beats", hard_cuts,
+                   G_CALLBACK(on_hard_cuts_toggled), a);
+    add_number_row(beat_group, "Hard cut duration",
+                   "Minimum seconds between hard cuts", 0, 600, 1, 1,
+                   hard_cut_duration,
+                   G_CALLBACK(on_hard_cut_duration_value_changed), a);
+    add_number_row(beat_group, "Hard cut sensitivity",
+                   "Beat volume difference that triggers a hard cut",
+                   0, 20, 0.1, 1, hard_cut_sensitivity,
+                   G_CALLBACK(on_hard_cut_sensitivity_value_changed), a);
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(viz),
+                             ADW_PREFERENCES_GROUP(beat_group));
+
+    GtkWidget *timing = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(timing),
+                                    "Timing");
+    add_switch_row(timing, "Start presets clean",
+                   "Begin each preset on a blank canvas instead of the "
+                   "previous frame", start_clean,
+                   G_CALLBACK(on_preset_start_clean_toggled), a);
+    add_number_row(timing, "Frame rate cap",
+                   "0 = unlimited", 0, 240, 5, 0, (double)a->config.fps,
+                   G_CALLBACK(on_fps_value_changed), a);
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(viz),
+                             ADW_PREFERENCES_GROUP(timing));
+
+    GtkWidget *misc = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(misc), "Misc");
+    add_number_row(misc, "Easter egg",
+                   "Waveform spread sigma (must be greater than zero)",
+                   0.1, 10.0, 0.1, 1, egg,
+                   G_CALLBACK(on_easter_egg_value_changed), a);
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(viz),
+                             ADW_PREFERENCES_GROUP(misc));
+
+    adw_preferences_dialog_add(dlg, ADW_PREFERENCES_PAGE(viz));
 
     adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
 }
@@ -2316,6 +2713,13 @@ static void build_ui(app *a)
     g_signal_connect(area_motion, "motion", G_CALLBACK(on_area_motion), a);
     g_signal_connect(area_motion, "leave", G_CALLBACK(on_area_leave), a);
     gtk_widget_add_controller(a->glarea, area_motion);
+
+    /* Pointer -> projectM touch waveforms (config.mouse_events). Left
+     * click spawns / drags, right click destroys. */
+    GtkGestureClick *click = GTK_GESTURE_CLICK(gtk_gesture_click_new());
+    g_signal_connect(click, "pressed", G_CALLBACK(on_gl_pressed), a);
+    g_signal_connect(click, "released", G_CALLBACK(on_gl_released), a);
+    gtk_widget_add_controller(a->glarea, GTK_EVENT_CONTROLLER(click));
 
     /* Pointer over the header bar (keeps it from hiding out from under the
      * cursor). */

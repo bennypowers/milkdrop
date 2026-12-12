@@ -23,6 +23,20 @@ void config_set_defaults(milkdrop_config *cfg)
     cfg->autohide = true;
     cfg->resume_last = true;
 
+    /* projectM defaults (see parameters.h): keep behaviour identical
+     * unless the user changes something. */
+    cfg->hard_cuts = false;
+    cfg->hard_cut_duration = 20.0;
+    cfg->hard_cut_sensitivity = 2.0f;
+    cfg->aspect_correction = true;
+    cfg->preset_start_clean = false;
+    cfg->fps = 0; /* Unlimited; projectM's own 35 default only feeds the
+                   * fps constant presets see. */
+    cfg->texel_offset_x = 0.0f;
+    cfg->texel_offset_y = 0.0f;
+    cfg->easter_egg = 1.0f;
+    cfg->mouse_events = true;
+
     /* The directories the plan calls for, both optional; a missing one is
      * skipped at scan time. */
     str_list_push(&cfg->preset_dirs, "~/.config/milkdrop/presets");
@@ -109,6 +123,34 @@ static void apply_line(milkdrop_config *cfg, char *line)
         cfg->autohide = parse_bool(value);
     } else if (strcmp(key, "resume_last") == 0) {
         cfg->resume_last = parse_bool(value);
+    } else if (strcmp(key, "hard_cuts") == 0) {
+        cfg->hard_cuts = parse_bool(value);
+    } else if (strcmp(key, "hard_cut_duration") == 0) {
+        cfg->hard_cut_duration = atof(value);
+        if (cfg->hard_cut_duration < 0.0)
+            cfg->hard_cut_duration = 0.0;
+    } else if (strcmp(key, "hard_cut_sensitivity") == 0) {
+        cfg->hard_cut_sensitivity = (float)atof(value);
+        if (cfg->hard_cut_sensitivity < 0.0f)
+            cfg->hard_cut_sensitivity = 0.0f;
+    } else if (strcmp(key, "aspect_correction") == 0) {
+        cfg->aspect_correction = parse_bool(value);
+    } else if (strcmp(key, "preset_start_clean") == 0) {
+        cfg->preset_start_clean = parse_bool(value);
+    } else if (strcmp(key, "fps") == 0) {
+        cfg->fps = atoi(value);
+        if (cfg->fps < 0)
+            cfg->fps = 0;
+    } else if (strcmp(key, "texel_offset_x") == 0) {
+        cfg->texel_offset_x = (float)atof(value);
+    } else if (strcmp(key, "texel_offset_y") == 0) {
+        cfg->texel_offset_y = (float)atof(value);
+    } else if (strcmp(key, "easter_egg") == 0) {
+        cfg->easter_egg = (float)atof(value);
+        if (cfg->easter_egg <= 0.0f)
+            cfg->easter_egg = 1.0f; /* API requires > 0 */
+    } else if (strcmp(key, "mouse_events") == 0) {
+        cfg->mouse_events = parse_bool(value);
     } else {
         log_debug("config: ignoring unknown key \"%s\"", key);
     }
