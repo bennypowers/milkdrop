@@ -39,5 +39,10 @@ const char *preset_playlist_random(preset_playlist *playlist, unsigned seed);
 /* Reset the shuffle order and pick the first entry. */
 const char *preset_playlist_first(preset_playlist *playlist, unsigned seed);
 
+/* Point the playlist at `path` if it is present (sets index + current).
+ * Returns the path on success, NULL if it is not in the playlist. Shuffle
+ * first if a random order is wanted. */
+const char *preset_playlist_set(preset_playlist *playlist, const char *path);
+
 /* True if `path` looks like a MilkDrop/projectM preset by extension. */
 bool preset_has_preset_extension(const char *name);

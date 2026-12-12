@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -103,6 +104,10 @@ typedef struct {
 
     /* Current preset label for logging. */
     char status[256];
+
+    /* Path to the config file, so runtime changes (e.g. the auto-hide
+     * toggle) can be persisted back to it. */
+    char config_path[512];
 
     /* Control socket (testing IPC). */
     int ctl_fd;
@@ -630,13 +635,194 @@ static void apply_reshape(app *a)
 }
 
 /* ------------------------------------------------------------------------ */
+/* State (last preset + recents, stored in the state home)                   */
+/* ------------------------------------------------------------------------ */
+
+#define MAX_RECENTS 100
+
+/* ~/.local/state/milkdrop, or $XDG_STATE_HOME/milkdrop when set. Caller frees. */
+static char *state_dir_path(void)
+{
+    const char *base = getenv("XDG_STATE_HOME");
+    char fallback[512];
+    if (!base || !*base) {
+        const char *home = getenv("HOME");
+        if (!home || !*home)
+            home = "~";
+        snprintf(fallback, sizeof(fallback), "%s/.local/state", home);
+        base = fallback;
+    }
+
+    char *expanded = expand_tilde(base);
+    if (!expanded)
+        return NULL;
+
+    char *dir = path_join(expanded, APP_NAME);
+    free(expanded);
+    return dir;
+}
+
+/* mkdir -p. */
+static bool mkdir_p(const char *path)
+{
+    char *copy = strdup(path);
+    if (!copy)
+        return false;
+
+    bool ok = true;
+    for (char *p = copy + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(copy, 0755) != 0 && errno != EEXIST)
+                ok = false;
+            *p = '/';
+        }
+    }
+    if (mkdir(copy, 0755) != 0 && errno != EEXIST)
+        ok = false;
+
+    free(copy);
+    return ok;
+}
+
+static bool ensure_state_dir(void)
+{
+    char *dir = state_dir_path();
+    if (!dir)
+        return false;
+
+    bool ok = mkdir_p(dir);
+    if (!ok)
+        log_warn("state: cannot create %s", dir);
+
+    free(dir);
+    return ok;
+}
+
+static void state_save_current(const char *path)
+{
+    if (!path || !*path || !ensure_state_dir())
+        return;
+
+    char *dir = state_dir_path();
+    char *file = path_join(dir, "current");
+    free(dir);
+    if (!file)
+        return;
+
+    FILE *f = fopen(file, "w");
+    if (f) {
+        fprintf(f, "%s\n", path);
+        fclose(f);
+    } else {
+        log_warn("state: cannot write %s: %s", file, strerror(errno));
+    }
+
+    free(file);
+}
+
+/* Malloc'd copy of the saved current preset, or NULL. Caller frees. */
+static char *state_load_current(void)
+{
+    char *dir = state_dir_path();
+    if (!dir)
+        return NULL;
+
+    char *file = path_join(dir, "current");
+    free(dir);
+    if (!file)
+        return NULL;
+
+    char *contents = read_file_all(file, NULL);
+    free(file);
+    if (!contents)
+        return NULL;
+
+    size_t len = strlen(contents);
+    while (len > 0 && (contents[len - 1] == '\n' || contents[len - 1] == '\r'
+                       || contents[len - 1] == ' ' || contents[len - 1] == '\t'))
+        contents[--len] = '\0';
+
+    if (len == 0) {
+        free(contents);
+        return NULL;
+    }
+    return contents;
+}
+
+/* Record `path` as the most recent preset (dedup, newest first, capped). */
+static void state_add_recent(const char *path)
+{
+    if (!path || !*path || !ensure_state_dir())
+        return;
+
+    char *dir = state_dir_path();
+    char *file = path_join(dir, "recents");
+    free(dir);
+    if (!file)
+        return;
+
+    char *contents = read_file_all(file, NULL);
+
+    str_list recents;
+    str_list_init(&recents);
+    str_list_push(&recents, path);
+
+    if (contents) {
+        char *save = NULL;
+        char *line = strtok_r(contents, "\n", &save);
+        while (line) {
+            if (*line && strcmp(line, path) != 0)
+                str_list_push(&recents, line);
+            line = strtok_r(NULL, "\n", &save);
+        }
+    }
+    free(contents);
+
+    while (recents.count > MAX_RECENTS) {
+        free(recents.items[recents.count - 1]);
+        recents.count--;
+    }
+
+    FILE *f = fopen(file, "w");
+    if (f) {
+        for (size_t i = 0; i < recents.count; i++)
+            fprintf(f, "%s\n", recents.items[i]);
+        fclose(f);
+    } else {
+        log_warn("state: cannot write %s: %s", file, strerror(errno));
+    }
+
+    str_list_free(&recents);
+    free(file);
+}
+
+/* ------------------------------------------------------------------------ */
 /* Presets                                                                   */
 /* ------------------------------------------------------------------------ */
 
 static void load_current_preset(app *a)
 {
-    const char *path = preset_playlist_first(&a->playlist,
-                                             (unsigned)(monotonic_seconds() * 1000.0));
+    unsigned seed = (unsigned)(monotonic_seconds() * 1000.0);
+    char *restored = state_load_current();
+    const char *path = NULL;
+
+    /* Resume the last preset when it is still part of the playlist. */
+    if (restored && restored[0]) {
+        str_list_shuffle(&a->playlist.shuffled, seed);
+        a->playlist.use_shuffle = true;
+        if (preset_playlist_set(&a->playlist, restored))
+            path = restored; /* the malloc'd copy stays valid below */
+        else
+            log_info("state: saved preset is gone; choosing a fresh one");
+    }
+
+    if (!path) {
+        free(restored);
+        restored = NULL;
+        path = preset_playlist_first(&a->playlist, seed);
+    }
+
     if (!path) {
         log_warn("no presets found; loading the built-in idle preset");
         projectm_load_preset_file(a->projectm, "idle://idle.milk", false);
@@ -647,8 +833,10 @@ static void load_current_preset(app *a)
 
     projectm_load_preset_file(a->projectm, path, false);
     snprintf(a->status, sizeof(a->status), "%s", path);
+    state_save_current(path);
     log_info("preset: %s", path);
     update_title(a, path);
+    free(restored);
 }
 
 /* Load a preset with our own crossfade (snapshot -> hard cut -> dissolve). */
@@ -687,6 +875,8 @@ static void apply_preset_change(app *a, const char *path)
     }
     snprintf(a->status, sizeof(a->status), "%s", path);
     update_title(a, path);
+    state_save_current(path);
+    state_add_recent(path);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1222,6 +1412,8 @@ static void on_autohide_toggled(GObject *row, GParamSpec *pspec, gpointer user_d
         set_header_visible(a, true);
     else
         a->last_interaction = monotonic_seconds();
+
+    config_set_value(a->config_path, "autohide", a->autohide ? "true" : "false");
 }
 
 static void show_preferences(app *a)
@@ -1292,6 +1484,189 @@ static void show_about(app *a)
         "A standalone MilkDrop-compatible music visualizer for Wayland, "
         "powered by projectM.");
     adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Preset browser                                                            */
+/* ------------------------------------------------------------------------ */
+
+/* Case-insensitive substring match on the full path, so both preset names and
+ * parent folders are searchable. */
+static bool preset_path_matches(const char *path, const char *query)
+{
+    if (!query || !*query)
+        return true;
+    return strcasestr(path, query) != NULL;
+}
+
+/* Build a selection model over the playlist paths matching `query`. Each row
+ * is a plain GObject carrying its path as data. Caller unrefs the result. */
+static GtkSelectionModel *build_preset_selection(const char *query)
+{
+    app *a = g_app;
+    GListStore *store = g_list_store_new(G_TYPE_OBJECT);
+
+    for (size_t i = 0; i < a->playlist.paths.count; i++) {
+        const char *path = a->playlist.paths.items[i];
+        if (!preset_path_matches(path, query))
+            continue;
+
+        GObject *obj = g_object_new(G_TYPE_OBJECT, NULL);
+        g_object_set_data_full(obj, "path", strdup(path), g_free);
+        g_list_store_append(store, obj);
+        g_object_unref(obj); /* the store keeps its own reference */
+    }
+
+    /* gtk_single_selection_new() takes ownership of the model (transfer full),
+     * so the store must not be unreffed here. */
+    GtkSingleSelection *sel =
+        GTK_SINGLE_SELECTION(gtk_single_selection_new(G_LIST_MODEL(store)));
+    return GTK_SELECTION_MODEL(sel);
+}
+
+static void browser_factory_setup(GtkSignalListItemFactory *factory,
+                                  GtkListItem *item, gpointer user_data)
+{
+    (void)factory; (void)user_data;
+    gtk_list_item_set_activatable(item, TRUE);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 6);
+    gtk_widget_set_margin_bottom(box, 6);
+
+    GtkWidget *name = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(name), 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+
+    GtkWidget *folder = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(folder), 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(folder), PANGO_ELLIPSIZE_END);
+    gtk_widget_add_css_class(folder, "dim-label");
+    gtk_widget_add_css_class(folder, "caption");
+
+    gtk_box_append(GTK_BOX(box), name);
+    gtk_box_append(GTK_BOX(box), folder);
+
+    g_object_set_data(G_OBJECT(item), "name-label", name);
+    g_object_set_data(G_OBJECT(item), "folder-label", folder);
+
+    gtk_list_item_set_child(item, box);
+}
+
+static void browser_factory_bind(GtkSignalListItemFactory *factory,
+                                 GtkListItem *item, gpointer user_data)
+{
+    (void)factory; (void)user_data;
+    GObject *preset_obj = gtk_list_item_get_item(item);
+    if (!preset_obj)
+        return;
+
+    const char *path = g_object_get_data(preset_obj, "path");
+    GtkWidget *name_label = g_object_get_data(G_OBJECT(item), "name-label");
+    GtkWidget *folder_label = g_object_get_data(G_OBJECT(item), "folder-label");
+    if (!path || !name_label || !folder_label)
+        return;
+
+    /* Name: basename with the extension stripped. */
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char *name = strdup(base);
+    char *dot = strrchr(name, '.');
+    if (dot && dot != name)
+        *dot = '\0';
+
+    /* Folder: the immediate parent directory. */
+    char *dir = g_path_get_dirname(path);
+    char *folder = g_path_get_basename(dir);
+    g_free(dir);
+
+    gtk_label_set_text(GTK_LABEL(name_label), name);
+    gtk_label_set_text(GTK_LABEL(folder_label), folder);
+
+    g_free(name);
+    g_free(folder);
+}
+
+static void on_browser_search_changed(GtkSearchEntry *entry, gpointer user_data)
+{
+    GtkListView *list = GTK_LIST_VIEW(user_data);
+    const char *query = gtk_editable_get_text(GTK_EDITABLE(entry));
+
+    GtkSelectionModel *sel = build_preset_selection(query);
+    gtk_list_view_set_model(list, sel);
+    g_object_unref(sel);
+}
+
+static void on_browser_activate(GtkListView *list, guint position, gpointer user_data)
+{
+    AdwDialog *dialog = ADW_DIALOG(user_data);
+
+    GtkSelectionModel *model = gtk_list_view_get_model(list);
+    GObject *obj = g_list_model_get_object(G_LIST_MODEL(model), position); /* new ref */
+    if (obj) {
+        const char *path = g_object_get_data(obj, "path");
+        if (path && g_app)
+            apply_preset_change(g_app, path);
+        g_object_unref(obj);
+    }
+
+    adw_dialog_close(dialog);
+}
+
+static void show_preset_browser(app *a)
+{
+    AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
+    adw_dialog_set_title(dialog, "Presets");
+    adw_dialog_set_content_width(dialog, 480);
+    adw_dialog_set_content_height(dialog, 640);
+    adw_dialog_set_follows_content_size(dialog, FALSE);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+
+    GtkWidget *search = gtk_search_entry_new();
+    gtk_widget_set_margin_start(search, 12);
+    gtk_widget_set_margin_end(search, 12);
+    gtk_widget_set_margin_top(search, 12);
+    gtk_widget_set_margin_bottom(search, 12);
+
+    GtkWidget *scroller = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroller, TRUE);
+
+    GtkSignalListItemFactory *factory =
+        GTK_SIGNAL_LIST_ITEM_FACTORY(gtk_signal_list_item_factory_new());
+    g_signal_connect(factory, "setup", G_CALLBACK(browser_factory_setup), NULL);
+    g_signal_connect(factory, "bind", G_CALLBACK(browser_factory_bind), NULL);
+
+    GtkSelectionModel *sel = build_preset_selection("");
+    /* gtk_list_view_new() takes ownership of both the model and the factory
+     * (transfer full), so neither is unreffed here. */
+    GtkListView *list = GTK_LIST_VIEW(gtk_list_view_new(sel, GTK_LIST_ITEM_FACTORY(factory)));
+
+    gtk_list_view_set_single_click_activate(list, FALSE);
+    gtk_widget_set_vexpand(GTK_WIDGET(list), TRUE);
+    gtk_widget_set_hexpand(GTK_WIDGET(list), TRUE);
+
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), GTK_WIDGET(list));
+
+    gtk_box_append(GTK_BOX(box), search);
+    gtk_box_append(GTK_BOX(box), scroller);
+
+    adw_dialog_set_child(dialog, box);
+
+    g_signal_connect(search, "search-changed", G_CALLBACK(on_browser_search_changed), list);
+    g_signal_connect(list, "activate", G_CALLBACK(on_browser_activate), dialog);
+
+    adw_dialog_present(dialog, GTK_WIDGET(a->window));
+}
+
+static void on_browser_clicked(GtkButton *button, gpointer user_data)
+{
+    (void)button;
+    show_preset_browser((app *)user_data);
 }
 
 static void on_action_preferences(GSimpleAction *action, GVariant *param,
@@ -1412,6 +1787,12 @@ static void build_ui(app *a)
     adw_header_bar_set_title_widget(ADW_HEADER_BAR(a->headerbar), a->title_label);
 
     adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
+
+    GtkWidget *browser_button = gtk_button_new_from_icon_name("view-list-symbolic");
+    gtk_widget_set_tooltip_text(browser_button, "Preset Browser");
+    gtk_widget_add_css_class(browser_button, "flat");
+    g_signal_connect(browser_button, "clicked", G_CALLBACK(on_browser_clicked), a);
+    adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), browser_button);
 
     gtk_revealer_set_child(GTK_REVEALER(a->revealer), a->headerbar);
 
@@ -1581,6 +1962,7 @@ int main(int argc, char **argv)
                  getenv("HOME") ? getenv("HOME") : "~", APP_NAME);
         config_path = default_config;
     }
+    snprintf(a->config_path, sizeof(a->config_path), "%s", config_path);
 
     if (!config_load(&a->config, config_path)) {
         log_error("failed to load config from %s", config_path);

@@ -186,3 +186,18 @@ const char *preset_playlist_first(preset_playlist *playlist, unsigned seed)
     playlist->index = 0;
     return preset_playlist_next(playlist);
 }
+
+const char *preset_playlist_set(preset_playlist *playlist, const char *path)
+{
+    if (!path || !*path)
+        return NULL;
+
+    for (size_t i = 0; i < playlist->shuffled.count; i++) {
+        if (strcmp(playlist->shuffled.items[i], path) == 0) {
+            playlist->index = i;
+            snprintf(playlist->current, sizeof(playlist->current), "%s", path);
+            return path;
+        }
+    }
+    return NULL;
+}

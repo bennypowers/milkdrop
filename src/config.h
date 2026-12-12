@@ -36,3 +36,9 @@ bool config_load(milkdrop_config *cfg, const char *path);
 
 /* Apply built-in defaults. Called by config_load before parsing. */
 void config_set_defaults(milkdrop_config *cfg);
+
+/* Update or append a single key=value in the config file at `path`, leaving
+ * every other line (comments, unknown keys, ordering) untouched. Creates the
+ * file and its parent directory when they do not exist yet. Used to persist
+ * settings changed at runtime (e.g. the auto-hide toggle). */
+bool config_set_value(const char *path, const char *key, const char *value);

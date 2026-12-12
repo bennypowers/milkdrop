@@ -3,9 +3,11 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 void config_set_defaults(milkdrop_config *cfg)
 {
@@ -145,4 +147,92 @@ bool config_load(milkdrop_config *cfg, const char *path)
 
     free(contents);
     return true;
+}
+
+/* Create every missing component of `path`'s directory (mkdir -p). */
+static bool make_parent_dir(const char *path)
+{
+    char *copy = strdup(path);
+    if (!copy)
+        return false;
+
+    bool ok = true;
+    for (char *p = copy + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(copy, 0755) != 0 && errno != EEXIST)
+                ok = false;
+            *p = '/';
+        }
+    }
+    if (mkdir(copy, 0755) != 0 && errno != EEXIST)
+        ok = false;
+
+    free(copy);
+    return ok;
+}
+
+bool config_set_value(const char *path, const char *key, const char *value)
+{
+    char *expanded = expand_tilde(path);
+    if (!expanded || !key || !value)
+        return false;
+
+    size_t len = 0;
+    char *contents = read_file_all(expanded, &len);
+
+    char *out = NULL;
+    size_t out_len = 0;
+    FILE *ms = open_memstream(&out, &out_len);
+    if (!ms) {
+        free(expanded);
+        free(contents);
+        return false;
+    }
+
+    bool found = false;
+    if (contents) {
+        char *save = NULL;
+        char *line = strtok_r(contents, "\n", &save);
+        while (line) {
+            bool match = false;
+            char *eq = strchr(line, '=');
+            if (eq && !found) {
+                /* Compare the key before the '=' without disturbing the line. */
+                char *key_copy = strndup(line, (size_t)(eq - line));
+                if (key_copy) {
+                    match = strcmp(trim(key_copy), key) == 0;
+                    free(key_copy);
+                }
+            }
+            if (match) {
+                found = true;
+                fprintf(ms, "%s=%s\n", key, value);
+            } else {
+                fprintf(ms, "%s\n", line);
+            }
+            line = strtok_r(NULL, "\n", &save);
+        }
+    }
+    if (!found)
+        fprintf(ms, "%s=%s\n", key, value);
+
+    fclose(ms);
+    free(contents);
+
+    make_parent_dir(expanded);
+
+    FILE *f = fopen(expanded, "w");
+    if (!f) {
+        log_warn("config: cannot write %s: %s", expanded, strerror(errno));
+        free(out);
+        free(expanded);
+        return false;
+    }
+    size_t written = fwrite(out, 1, out_len, f);
+    fclose(f);
+    free(out);
+    free(expanded);
+
+    return written == out_len;
 }
