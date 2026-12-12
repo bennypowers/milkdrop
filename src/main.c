@@ -146,6 +146,7 @@ typedef struct {
     GtkWidget *browser_search;
     GtkWidget *browser_filter;
     GtkWidget *browser_scroller;
+    GtkWidget *browser_stack;  /* grid <-> empty-state switch */
 
     /* Paths whose thumbnails are being generated for visible cells,
      * mapped to the widgets to update when generation lands. */
@@ -2146,6 +2147,12 @@ static void refresh_browser_model(app *a, bool reset_scroll)
 
     GtkSelectionModel *sel = build_preset_selection(query, favourites_only);
     gtk_grid_view_set_model(GTK_GRID_VIEW(a->browser_view), sel);
+
+    if (a->browser_stack)
+        gtk_stack_set_visible_child_name(
+            GTK_STACK(a->browser_stack),
+            g_list_model_get_n_items(G_LIST_MODEL(sel)) > 0 ? "grid"
+                                                            : "empty");
     g_object_unref(sel);
 
     if (!reset_scroll && vadj)
@@ -2415,6 +2422,7 @@ static void on_browser_closed(GtkWidget *dialog, gpointer user_data)
     a->browser_search = NULL;
     a->browser_filter = NULL;
     a->browser_scroller = NULL;
+    a->browser_stack = NULL;
     if (a->browser_pending_thumbs) {
         g_hash_table_destroy(a->browser_pending_thumbs);
         a->browser_pending_thumbs = NULL;
@@ -2448,11 +2456,6 @@ static void show_preset_browser(app *a)
     adw_dialog_set_content_height(dialog, 640);
     adw_dialog_set_follows_content_size(dialog, FALSE);
 
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-
-    /* AdwHeaderBar inside an AdwDialog shows the dialog title and an
-     * automatic close button (and adjusts the decoration layout to just
-     * that), so the chrome needs no hand-rolled widgets. */
     GtkWidget *header = adw_header_bar_new();
     adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(header), FALSE);
 
@@ -2466,7 +2469,10 @@ static void show_preset_browser(app *a)
     adw_header_bar_pack_start(ADW_HEADER_BAR(header), search);
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), filter);
 
-    gtk_box_append(GTK_BOX(box), header);
+    /* AdwToolbarView is the canonical dialog chrome: top bar slot for the
+     * header, content slot below. */
+    GtkWidget *toolbar_view = adw_toolbar_view_new();
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
@@ -2489,15 +2495,27 @@ static void show_preset_browser(app *a)
     gtk_widget_set_hexpand(grid, TRUE);
 
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), grid);
-    gtk_box_append(GTK_BOX(box), scroller);
 
-    adw_dialog_set_child(dialog, box);
+    /* Adw-style empty state for queries with no matches. */
+    GtkWidget *empty = adw_status_page_new();
+    adw_status_page_set_icon_name(ADW_STATUS_PAGE(empty),
+                                  "system-search-symbolic");
+    adw_status_page_set_title(ADW_STATUS_PAGE(empty), "No presets found");
+    adw_status_page_set_description(ADW_STATUS_PAGE(empty),
+                                    "Try a different search query.");
+    GtkWidget *stack = gtk_stack_new();
+    gtk_stack_add_named(GTK_STACK(stack), scroller, "grid");
+    gtk_stack_add_named(GTK_STACK(stack), empty, "empty");
+
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar_view), stack);
+    adw_dialog_set_child(dialog, toolbar_view);
 
     /* Track the open browser so favourites toggles can refresh the grid. */
     a->browser_view = grid;
     a->browser_search = search;
     a->browser_filter = filter;
     a->browser_scroller = scroller;
+    a->browser_stack = stack;
 
     g_signal_connect(search, "search-changed",
                      G_CALLBACK(on_browser_search_changed), a);
