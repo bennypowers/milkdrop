@@ -2145,7 +2145,7 @@ static void refresh_browser_model(app *a, bool reset_scroll)
     double vpos = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
 
     GtkSelectionModel *sel = build_preset_selection(query, favourites_only);
-    gtk_list_view_set_model(GTK_LIST_VIEW(a->browser_view), sel);
+    gtk_grid_view_set_model(GTK_GRID_VIEW(a->browser_view), sel);
     g_object_unref(sel);
 
     if (!reset_scroll && vadj)
@@ -2384,12 +2384,12 @@ static void browser_factory_bind(GtkSignalListItemFactory *factory,
     g_free(folder);
 }
 
-static void on_browser_activate(GtkListView *list, guint position,
+static void on_browser_activate(GtkGridView *grid, guint position,
                                 gpointer user_data)
 {
     AdwDialog *dialog = ADW_DIALOG(user_data);
 
-    GtkSelectionModel *model = gtk_list_view_get_model(list);
+    GtkSelectionModel *model = gtk_grid_view_get_model(grid);
     GObject *obj = g_list_model_get_object(G_LIST_MODEL(model), position);
     if (obj) {
         const char *path = g_object_get_data(obj, "path");
@@ -2440,13 +2440,6 @@ static void on_browser_clicked(GtkButton *button, gpointer user_data)
     show_preset_browser((app *)user_data);
 }
 
-/* The dialog outlives the button, so it can serve as the user_data. */
-static void on_browser_close_clicked(GtkButton *button, gpointer dialog)
-{
-    (void)button;
-    adw_dialog_close(ADW_DIALOG(dialog));
-}
-
 static void show_preset_browser(app *a)
 {
     AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
@@ -2457,32 +2450,23 @@ static void show_preset_browser(app *a)
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
-    /* Toolbar: search + favourites filter. */
-    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_set_margin_start(toolbar, 16);
-    gtk_widget_set_margin_end(toolbar, 16);
-    gtk_widget_set_margin_top(toolbar, 16);
-    gtk_widget_set_margin_bottom(toolbar, 16);
+    /* AdwHeaderBar inside an AdwDialog shows the dialog title and an
+     * automatic close button (and adjusts the decoration layout to just
+     * that), so the chrome needs no hand-rolled widgets. */
+    GtkWidget *header = adw_header_bar_new();
+    adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(header), FALSE);
 
     GtkWidget *search = gtk_search_entry_new();
-    gtk_widget_set_hexpand(search, TRUE);
 
     GtkWidget *filter = gtk_toggle_button_new();
     gtk_button_set_icon_name(GTK_BUTTON(filter), "heart-outline-symbolic");
     gtk_widget_set_tooltip_text(filter, "Show favourites only");
     gtk_widget_add_css_class(filter, "pill");
 
-    gtk_box_append(GTK_BOX(toolbar), search);
-    gtk_box_append(GTK_BOX(toolbar), filter);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), search);
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header), filter);
 
-    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic");
-    gtk_widget_set_tooltip_text(close, "Close");
-    gtk_widget_add_css_class(close, "flat");
-    g_signal_connect(close, "clicked", G_CALLBACK(on_browser_close_clicked),
-                     dialog);
-    gtk_box_append(GTK_BOX(toolbar), close);
-
-    gtk_box_append(GTK_BOX(box), toolbar);
+    gtk_box_append(GTK_BOX(box), header);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
@@ -2498,7 +2482,9 @@ static void show_preset_browser(app *a)
     /* gtk_grid_view_new() takes ownership of both the model and the factory
      * (transfer full), so neither is unreffed here. */
     GtkWidget *grid = gtk_grid_view_new(sel, GTK_LIST_ITEM_FACTORY(factory));
-    gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(grid), FALSE);
+    /* GtkGridView is not a GtkListView (the hierarchy changed in GTK 4.22);
+     * use its own setters. */
+    gtk_grid_view_set_single_click_activate(GTK_GRID_VIEW(grid), FALSE);
     gtk_widget_set_vexpand(grid, TRUE);
     gtk_widget_set_hexpand(grid, TRUE);
 
