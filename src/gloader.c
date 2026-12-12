@@ -76,6 +76,7 @@ PFN_glCheckFramebufferStatus p_glCheckFramebufferStatus;
 PFN_glGenTextures p_glGenTextures;
 PFN_glBindTexture p_glBindTexture;
 PFN_glTexImage2D p_glTexImage2D;
+PFN_glReadPixels p_glReadPixels;
 PFN_glTexParameteri p_glTexParameteri;
 PFN_glViewport p_glViewport;
 PFN_glClearColor p_glClearColor;
@@ -115,6 +116,8 @@ PFN_glUseProgram p_glUseProgram;
 PFN_glDeleteProgram p_glDeleteProgram;
 PFN_glGetUniformLocation p_glGetUniformLocation;
 PFN_glUniform1i p_glUniform1i;
+PFN_glUniform1f p_glUniform1f;
+PFN_glActiveTexture p_glActiveTexture;
 
 bool gl_load_app_functions(void)
 {
@@ -133,6 +136,7 @@ bool gl_load_app_functions(void)
     LOAD(p_glGenTextures, PFN_glGenTextures, "glGenTextures");
     LOAD(p_glBindTexture, PFN_glBindTexture, "glBindTexture");
     LOAD(p_glTexImage2D, PFN_glTexImage2D, "glTexImage2D");
+    LOAD(p_glReadPixels, PFN_glReadPixels, "glReadPixels");
     LOAD(p_glTexParameteri, PFN_glTexParameteri, "glTexParameteri");
 
     /* Optional: only needed for the VBO-based fullscreen triangle. We fall
@@ -165,6 +169,8 @@ bool gl_load_app_functions(void)
     LOAD(p_glUseProgram, PFN_glUseProgram, "glUseProgram");
     LOAD(p_glGetUniformLocation, PFN_glGetUniformLocation, "glGetUniformLocation");
     LOAD(p_glUniform1i, PFN_glUniform1i, "glUniform1i");
+    LOAD(p_glUniform1f, PFN_glUniform1f, "glUniform1f");
+    LOAD(p_glActiveTexture, PFN_glActiveTexture, "glActiveTexture");
 
     LOAD_OPTIONAL(p_glGetShaderInfoLog, PFN_glGetShaderInfoLog, "glGetShaderInfoLog");
     LOAD_OPTIONAL(p_glGetProgramInfoLog, PFN_glGetProgramInfoLog, "glGetProgramInfoLog");

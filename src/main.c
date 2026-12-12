@@ -4,10 +4,14 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,6 +44,12 @@ void app_request_quit(void);
 #define IDLE_TIMEOUT_SECONDS 5.0
 #define IDLE_FPS 10
 
+/* Preset crossfade duration (seconds). The outgoing frame is held in a
+ * snapshot texture and dissolved into the incoming preset over this long.
+ * Kept short: the snapshot is a still, so a long dissolve would linger on a
+ * frozen image. */
+#define XFADE_DURATION 1.5
+
 /* How much audio to feed projectM per render, in frames. projectM buffers
  * internally (~576 samples/channel), so draining in modest chunks keeps the
  * render thread's work bounded. */
@@ -60,7 +70,18 @@ typedef struct {
     GLuint blit_vao;
     GLuint blit_program;
     GLint blit_tex_loc;
+    GLint blit_prev_loc;
+    GLint blit_mix_loc;
     bool has_vbo;
+
+    /* Preset crossfade: the outgoing frame is snapshotted into snap_texture
+     * at the moment of the change, projectM hard-cuts to the incoming preset
+     * (which is seeded from the outgoing image), and the blit shader dissolves
+     * snapshot -> live over XFADE_DURATION. u_mix=1 shows the snapshot, 0 the
+     * live frame. */
+    GLuint snap_texture;
+    bool xfade_active;
+    double xfade_start;
 
     /* projectM's output texture size (== the window size we set). NOT the
      * mesh size: the mesh is the warp grid resolution, capped at 300 inside
@@ -109,6 +130,26 @@ typedef struct {
 
     /* Current preset label for logging. */
     char status[256];
+
+    /* Control socket (testing IPC): a Unix-domain listener in
+     * $XDG_RUNTIME_DIR so presets can be changed and frames dumped without
+     * a keyboard or window focus. -1 when disabled. */
+    int ctl_fd;
+    char ctl_path[192];
+
+    /* xfade diagnostics (MILKDROP_XFADE_TEST=1): auto-change the preset a
+     * couple of seconds in, then sample the centre pixel of the render FBO
+     * so a log shows whether the transition blends or snaps to black. */
+    bool xfade_test;
+    bool xfade_changed;
+    double xfade_change_at;
+    double last_xfade_sample;
+
+    /* Continuous brightness sampling (MILKDROP_SAMPLE=1): log whole-frame
+     * brightness twice a second so a log shows exactly when the picture
+     * goes blank during an IPC-triggered change. */
+    bool sample;
+    double last_sample_t;
 } app;
 
 static app *g_app = NULL;
@@ -221,6 +262,57 @@ static const struct wl_registry_listener registry_listener = {
 
 static void load_current_preset(app *a);
 
+/* Load a preset with our own crossfade, logging the call's timing.
+ *
+ * projectM's built-in soft-cut transition rendered blank on this setup, so
+ * we bypass it: snapshot the outgoing frame, hard-cut to the incoming preset
+ * (which projectM seeds from the outgoing image because presetStartClean is
+ * false, so both sides of the dissolve begin from the same picture), then
+ * dissolve snapshot -> live in the blit shader over XFADE_DURATION. */
+static void apply_preset_change(app *a, const char *path)
+{
+    double t0 = monotonic_seconds();
+
+    /* Snapshot the frame currently on screen. blit_fbo holds the outgoing
+     * preset's last render. glReadPixels + upload is used rather than
+     * glCopyTexImage2D because the former is already proven on this driver;
+     * a silently-failing copy would leave a black snapshot and reproduce the
+     * very black flash we are fixing. One capture per change, so the CPU
+     * round-trip is negligible next to the dissolve. */
+    bool snapshotted = false;
+    if (a->render_width > 0 && a->render_height > 0 && p_glReadPixels && p_glTexImage2D) {
+        GLsizei w = (GLsizei)a->render_width;
+        GLsizei h = (GLsizei)a->render_height;
+        unsigned char *buf = malloc((size_t)w * (size_t)h * 4);
+        if (buf) {
+            p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
+            p_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+            p_glBindTexture(GL_TEXTURE_2D, a->snap_texture);
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
+                           GL_UNSIGNED_BYTE, buf);
+            p_glBindTexture(GL_TEXTURE_2D, 0);
+            free(buf);
+            snapshotted = true;
+        }
+    }
+
+    log_info("transition: start -> %s", path);
+    projectm_load_preset_file(a->projectm, path, false); /* hard cut */
+
+    if (snapshotted) {
+        log_info("transition: hard-cut loaded in %.2fs; dissolving over %.1fs",
+                 monotonic_seconds() - t0, XFADE_DURATION);
+        a->xfade_active = true;
+        a->xfade_start = monotonic_seconds();
+    } else {
+        /* No usable snapshot: a plain hard cut beats dissolving from a stale
+         * or black frame. */
+        log_info("transition: hard-cut loaded in %.2fs (snapshot unavailable)",
+                 monotonic_seconds() - t0);
+    }
+    snprintf(a->status, sizeof(a->status), "%s", path);
+}
+
 static void handle_key(app *a, uint32_t key, uint32_t state)
 {
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
@@ -236,29 +328,23 @@ static void handle_key(app *a, uint32_t key, uint32_t state)
         break;
     case XKB_KEY_n: {
         const char *path = preset_playlist_next(&a->playlist);
-        if (path) {
-            projectm_load_preset_file(a->projectm, path, true);
-            log_info("preset: %s", path);
-        } else {
+        if (path)
+            apply_preset_change(a, path);
+        else
             log_warn("no presets loaded");
-        }
         break;
     }
     case XKB_KEY_p: {
         const char *path = preset_playlist_prev(&a->playlist);
-        if (path) {
-            projectm_load_preset_file(a->projectm, path, true);
-            log_info("preset: %s", path);
-        }
+        if (path)
+            apply_preset_change(a, path);
         break;
     }
     case XKB_KEY_r: {
         unsigned seed = (unsigned)(monotonic_seconds() * 1000.0) ^ (unsigned)getpid();
         const char *path = preset_playlist_random(&a->playlist, seed);
-        if (path) {
-            projectm_load_preset_file(a->projectm, path, true);
-            log_info("preset: %s", path);
-        }
+        if (path)
+            apply_preset_change(a, path);
         break;
     }
     case XKB_KEY_Up: {
@@ -421,9 +507,13 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     if (a->xkb_state)
         keysym = xkb_state_key_get_one_sym(a->xkb_state, key + 8);
 
-    /* Always logged: a visualizer sees few keys, and input problems are
-     * the hardest thing to diagnose from a log that stays silent. */
-    log_info("key: keycode %u keysym %u state %u", key, (unsigned)keysym, state);
+    /* Debug-level: useful when chasing input problems, too noisy for normal
+     * running (fires on every keypress). */
+    char kname[32] = "?";
+    if (keysym != XKB_KEY_NoSymbol)
+        xkb_keysym_get_name(keysym, kname, sizeof(kname));
+    log_debug("key: keycode %u (xkb %u) keysym %u '%s' state %u", key, key + 8,
+              (unsigned)keysym, kname, state);
 
     if (keysym == XKB_KEY_NoSymbol)
         return;
@@ -726,10 +816,14 @@ static const char k_blit_fs[] =
     "#version 300 es\n"
     "precision mediump float;\n"
     "in vec2 v_uv;\n"
-    "uniform sampler2D u_tex;\n"
+    "uniform sampler2D u_tex;\n"   /* live frame (projectM -> blit_texture) */
+    "uniform sampler2D u_prev;\n"  /* snapshotted outgoing frame */
+    "uniform float u_mix;\n"      /* 1 = all snapshot, 0 = all live */
     "out vec4 o_color;\n"
     "void main() {\n"
-    "    o_color = texture(u_tex, v_uv);\n"
+    "    vec4 live = texture(u_tex, v_uv);\n"
+    "    vec4 prev = texture(u_prev, v_uv);\n"
+    "    o_color = mix(live, prev, u_mix);\n"
     "}\n";
 
 /* Compile one shader stage; returns 0 on failure with the log dumped. */
@@ -845,6 +939,23 @@ static bool setup_blit(app *a)
     }
 
     a->blit_tex_loc = p_glGetUniformLocation(a->blit_program, "u_tex");
+    a->blit_prev_loc = p_glGetUniformLocation(a->blit_program, "u_prev");
+    a->blit_mix_loc = p_glGetUniformLocation(a->blit_program, "u_mix");
+
+    /* Snapshot texture for the preset crossfade. Allocate a 1x1 placeholder
+     * so the blit shader always has a valid u_prev to sample even before the
+     * first change (u_mix is 0 then, so it contributes nothing). The first
+     * real capture resizes it via glCopyTexImage2D. */
+    if (p_glGenTextures) {
+        p_glGenTextures(1, &a->snap_texture);
+        if (a->snap_texture && p_glBindTexture && p_glTexImage2D) {
+            p_glBindTexture(GL_TEXTURE_2D, a->snap_texture);
+            static const unsigned char black[4] = {0, 0, 0, 255};
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+                           GL_UNSIGNED_BYTE, black);
+            p_glBindTexture(GL_TEXTURE_2D, 0);
+        }
+    }
 
     /* The fullscreen triangle lives in a VBO + VAO when the driver offers
      * them. GLES core profiles require a bound VAO for attribute state. */
@@ -876,6 +987,8 @@ static void free_blit(app *a)
         p_glDeleteFramebuffers(1, &a->blit_fbo);
     if (p_glDeleteTextures && a->blit_texture)
         p_glDeleteTextures(1, &a->blit_texture);
+    if (p_glDeleteTextures && a->snap_texture)
+        p_glDeleteTextures(1, &a->snap_texture);
     if (p_glDeleteBuffers && a->blit_vbo)
         p_glDeleteBuffers(1, &a->blit_vbo);
     if (p_glDeleteVertexArrays && a->blit_vao)
@@ -948,12 +1061,38 @@ static void blit_to_window(app *a)
     if (!a->has_vbo || !a->blit_program)
         return;
 
+    /* Crossfade mix: 1 = snapshot (outgoing preset), 0 = live (incoming).
+     * Ramps 1 -> 0 over XFADE_DURATION once a change is in flight. */
+    float mix = 0.0f;
+    if (a->xfade_active) {
+        double progress = (monotonic_seconds() - a->xfade_start) / XFADE_DURATION;
+        if (progress >= 1.0) {
+            a->xfade_active = false;
+        } else {
+            mix = (float)(1.0 - (progress > 0.0 ? progress : 0.0));
+        }
+    }
+
     /* Draw through the shader program: GLES core profiles refuse draws with
      * no program bound, which would otherwise leave the window black. */
     p_glUseProgram(a->blit_program);
+    /* Bind explicitly to unit 0: projectM's render leaves the active texture
+     * unit unspecified, but u_tex points at unit 0. */
+    if (p_glActiveTexture)
+        p_glActiveTexture(GL_TEXTURE0);
     p_glBindTexture(GL_TEXTURE_2D, a->blit_texture);
     if (a->blit_tex_loc >= 0)
         p_glUniform1i(a->blit_tex_loc, 0);
+
+    if (a->snap_texture && p_glActiveTexture) {
+        p_glActiveTexture(GL_TEXTURE1);
+        p_glBindTexture(GL_TEXTURE_2D, a->snap_texture);
+        p_glActiveTexture(GL_TEXTURE0);
+    }
+    if (a->blit_prev_loc >= 0)
+        p_glUniform1i(a->blit_prev_loc, 1);
+    if (a->blit_mix_loc >= 0)
+        p_glUniform1f(a->blit_mix_loc, mix);
 
     if (p_glBindVertexArray)
         p_glBindVertexArray(a->blit_vao);
@@ -1012,6 +1151,77 @@ static void update_blit_texture(app *a)
     }
 }
 
+/* Diagnostics for MILKDROP_XFADE_TEST=1: fire one smooth preset change a
+ * couple of seconds in, then sample whole-frame brightness so the log shows
+ * whether the transition blends, snaps to black, or the preset is simply
+ * dark at the sampled point. */
+static void xfade_log_frame(app *a, double since_change)
+{
+    size_t w = a->render_width, h = a->render_height;
+    if (w == 0 || h == 0)
+        return;
+
+    size_t npix = w * h;
+    unsigned char *buf = malloc(npix * 4);
+    if (!buf)
+        return;
+    /* projectM's render leaves an unknown framebuffer bound; read from ours. */
+    p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
+    p_glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+
+    unsigned long sum = 0;
+    unsigned char maxc = 0;
+    size_t nonzero = 0;
+    for (size_t i = 0; i < npix; i++) {
+        unsigned r = buf[i*4], g = buf[i*4+1], b = buf[i*4+2];
+        unsigned v = r + g + b;
+        sum += v;
+        if (v) nonzero++;
+        unsigned char m = r > g ? r : g;
+        if (b > m) m = b;
+        if (m > maxc) maxc = m;
+    }
+    free(buf);
+
+    log_info("xfade-sample t=%+.2fs frame %zux%zu avg=%.1f max=%u nonblack=%.1f%%",
+             since_change, w, h, (double)sum / (double)(npix * 3),
+             (unsigned)maxc, 100.0 * (double)nonzero / (double)npix);
+}
+
+static void xfade_probe(app *a)
+{
+    double now = monotonic_seconds() - a->start_time;
+
+    if (!a->xfade_changed) {
+        if (now - a->last_xfade_sample >= 0.5) {
+            a->last_xfade_sample = now;
+            xfade_log_frame(a, now - 2.0); /* negative = before the change */
+        }
+        if (now >= 2.0) {
+            const char *path = preset_playlist_next(&a->playlist);
+            if (path) {
+                projectm_load_preset_file(a->projectm, path, true);
+                log_info("xfade-test: switching to %s at t=%.2fs", path, now);
+            } else {
+                log_warn("xfade-test: no presets to switch to");
+            }
+            a->xfade_changed = true;
+            a->xfade_change_at = now;
+            a->last_xfade_sample = now;
+            xfade_log_frame(a, 0.0);
+        }
+        return;
+    }
+
+    double since = now - a->xfade_change_at;
+    if (since > 6.0)
+        return;
+    if (now - a->last_xfade_sample < 0.4)
+        return;
+    a->last_xfade_sample = now;
+    xfade_log_frame(a, since);
+}
+
 static void render_frame(app *a)
 {
     /* 1. Hand any buffered audio to projectM. */
@@ -1035,6 +1245,17 @@ static void render_frame(app *a)
     p_glBindTexture(GL_TEXTURE_2D, 0);
     p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
     projectm_opengl_render_frame_fbo(a->projectm, a->blit_fbo);
+
+    if (a->xfade_test)
+        xfade_probe(a);
+
+    if (a->sample) {
+        double now = monotonic_seconds() - a->start_time;
+        if (now - a->last_sample_t >= 0.5) {
+            a->last_sample_t = now;
+            xfade_log_frame(a, now);
+        }
+    }
 
     GLenum err = gl_drain_errors();
     if (err != GL_NO_ERROR)
@@ -1101,6 +1322,217 @@ static void update_idle_inhibitor(app *a)
 /* ------------------------------------------------------------------------ */
 /* Main loop                                                                 */
 /* ------------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------------ */
+/* Control socket (testing IPC)                                              */
+/* ------------------------------------------------------------------------ */
+
+/* A tiny Unix-domain listener so presets can be changed and frames dumped
+ * from a script, with no keyboard and no window focus. Wayland has no
+ * X11-style synthetic-input story that works across compositors (and niri
+ * exposes none), so the app talking for itself is the portable option.
+ *
+ * Line protocol, one command per connection:
+ *   next | prev | random        smooth-change the preset
+ *   state                       report current preset + render size
+ *   dump [path.bmp]             write the current frame as a 24-bit BMP
+ *   quit                        shut down
+ */
+
+static bool dump_frame_bmp(app *a, const char *path)
+{
+    size_t w = a->render_width, h = a->render_height;
+    if (w == 0 || h == 0)
+        return false;
+
+    unsigned char *rgba = malloc(w * h * 4);
+    if (!rgba)
+        return false;
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
+    p_glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+
+    /* glReadPixels hands back the bottom row first; a positive-height BMP
+     * also stores the bottom row first, so no vertical flip is needed. */
+    uint32_t row = (uint32_t)(w * 3);
+    uint32_t pad = (4 - (row % 4)) % 4;
+    uint32_t img_sz = (row + pad) * (uint32_t)h;
+    uint32_t file_sz = 14 + 40 + img_sz;
+
+    unsigned char hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    hdr[2] = (unsigned char)(file_sz);
+    hdr[3] = (unsigned char)(file_sz >> 8);
+    hdr[4] = (unsigned char)(file_sz >> 16);
+    hdr[5] = (unsigned char)(file_sz >> 24);
+    hdr[10] = 54; /* pixel-data offset */
+    hdr[14] = 40; /* DIB header size */
+    hdr[18] = (unsigned char)(w);
+    hdr[19] = (unsigned char)(w >> 8);
+    hdr[20] = (unsigned char)(w >> 16);
+    hdr[21] = (unsigned char)(w >> 24);
+    hdr[22] = (unsigned char)(h);
+    hdr[23] = (unsigned char)(h >> 8);
+    hdr[24] = (unsigned char)(h >> 16);
+    hdr[25] = (unsigned char)(h >> 24);
+    hdr[26] = 1;  /* planes */
+    hdr[28] = 24; /* bits per pixel */
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(rgba);
+        return false;
+    }
+
+    unsigned char *rowbuf = malloc(row + pad);
+    if (!rowbuf) {
+        free(rgba);
+        fclose(f);
+        return false;
+    }
+
+    fwrite(hdr, 1, sizeof(hdr), f);
+    for (uint32_t y = 0; y < h; y++) {
+        const unsigned char *src = rgba + (size_t)y * w * 4;
+        for (uint32_t x = 0; x < w; x++) {
+            rowbuf[x * 3 + 0] = src[x * 4 + 2]; /* B */
+            rowbuf[x * 3 + 1] = src[x * 4 + 1]; /* G */
+            rowbuf[x * 3 + 2] = src[x * 4 + 0]; /* R */
+        }
+        memset(rowbuf + row, 0, pad);
+        fwrite(rowbuf, 1, row + pad, f);
+    }
+
+    free(rowbuf);
+    free(rgba);
+    fclose(f);
+    return true;
+}
+
+static void ctl_change(app *a, const char *which, char *resp, size_t resp_sz)
+{
+    const char *path = NULL;
+    if (strcmp(which, "next") == 0)
+        path = preset_playlist_next(&a->playlist);
+    else if (strcmp(which, "prev") == 0)
+        path = preset_playlist_prev(&a->playlist);
+    else if (strcmp(which, "random") == 0) {
+        unsigned seed = (unsigned)(monotonic_seconds() * 1000.0) ^ (unsigned)getpid();
+        path = preset_playlist_random(&a->playlist, seed);
+    }
+
+    if (!path) {
+        snprintf(resp, resp_sz, "err no presets");
+        return;
+    }
+    apply_preset_change(a, path);
+    snprintf(resp, resp_sz, "ok %s", path);
+}
+
+static void ctl_handle(app *a)
+{
+    int cfd = accept(a->ctl_fd, NULL, NULL);
+    if (cfd < 0)
+        return;
+
+    /* Bound the read: this runs on the main thread, so a client that connects
+     * but never sends must not stall the render loop. */
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    char cmd[512];
+    ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
+    if (n <= 0) {
+        close(cfd);
+        return;
+    }
+    cmd[n] = '\0';
+    cmd[strcspn(cmd, "\r\n")] = '\0';
+    log_info("ctl: received '%s'", cmd);
+
+    char resp[1024];
+    if (strcmp(cmd, "next") == 0 || strcmp(cmd, "prev") == 0 || strcmp(cmd, "random") == 0) {
+        ctl_change(a, cmd, resp, sizeof(resp));
+    } else if (strcmp(cmd, "state") == 0) {
+        size_t tw = 0, th = 0;
+        projectm_get_window_size(a->projectm, &tw, &th);
+        snprintf(resp, sizeof(resp), "ok preset=%s render=%zux%zu frames=%llu",
+                 a->status, tw, th, (unsigned long long)a->frame_count);
+    } else if (strncmp(cmd, "dump", 4) == 0) {
+        const char *path = cmd + 4;
+        while (*path == ' ') path++;
+        if (*path == '\0')
+            path = "/tmp/milkdrop-dump.bmp";
+        if (dump_frame_bmp(a, path))
+            snprintf(resp, sizeof(resp), "ok %s", path);
+        else
+            snprintf(resp, sizeof(resp), "err dump failed");
+    } else if (strcmp(cmd, "quit") == 0) {
+        a->quit = true;
+        snprintf(resp, sizeof(resp), "ok bye");
+    } else {
+        snprintf(resp, sizeof(resp), "err unknown command '%s'", cmd);
+    }
+
+    size_t rl = strlen(resp);
+    if (rl && resp[rl - 1] != '\n')
+        strncat(resp, "\n", sizeof(resp) - rl - 1);
+    ssize_t ignored = write(cfd, resp, strlen(resp));
+    (void)ignored;
+    close(cfd);
+}
+
+static int ctl_create(app *a)
+{
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !*rt)
+        rt = "/tmp";
+    snprintf(a->ctl_path, sizeof(a->ctl_path), "%s/milkdrop.ctl", rt);
+    unlink(a->ctl_path); /* remove a stale socket from a previous run */
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        log_warn("ctl: socket() failed: %s", strerror(errno));
+        return -1;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t plen = strlen(a->ctl_path);
+    if (plen >= sizeof(addr.sun_path)) {
+        log_warn("ctl: socket path too long: %s", a->ctl_path);
+        close(fd);
+        return -1;
+    }
+    memcpy(addr.sun_path, a->ctl_path, plen + 1);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        log_warn("ctl: bind(%s) failed: %s", a->ctl_path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 8) < 0) {
+        log_warn("ctl: listen() failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    log_info("ctl: listening on %s", a->ctl_path);
+    return fd;
+}
+
+static void ctl_destroy(app *a)
+{
+    if (a->ctl_fd >= 0) {
+        close(a->ctl_fd);
+        a->ctl_fd = -1;
+    }
+    if (a->ctl_path[0])
+        unlink(a->ctl_path);
+}
 
 static void run(app *a)
 {
@@ -1171,10 +1603,20 @@ static void run(app *a)
         }
         wl_display_flush(a->window.display);
 
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int pres = poll(&pfd, 1, timeout_ms);
+        struct pollfd pfds[2];
+        int npfds = 0;
+        pfds[npfds++] = (struct pollfd){ .fd = fd, .events = POLLIN, .revents = 0 };
+        if (a->ctl_fd >= 0)
+            pfds[npfds++] = (struct pollfd){ .fd = a->ctl_fd, .events = POLLIN, .revents = 0 };
+        int pres = poll(pfds, (nfds_t)npfds, timeout_ms);
 
-        if (pres > 0 && (pfd.revents & POLLIN)) {
+        /* Control socket first: a command may change the preset or dump the
+         * current frame, both of which should land before this iteration's
+         * render decision. */
+        if (a->ctl_fd >= 0 && pres > 0 && (pfds[1].revents & POLLIN))
+            ctl_handle(a);
+
+        if (pres > 0 && (pfds[0].revents & POLLIN)) {
             wl_display_read_events(a->window.display);
             wl_display_dispatch_pending(a->window.display);
         } else {
@@ -1243,6 +1685,7 @@ static void run(app *a)
 
 static void app_destroy(app *a)
 {
+    ctl_destroy(a);
     audio_capture_stop(&a->audio);
 
     if (a->inhibitor) {
@@ -1306,6 +1749,7 @@ static void print_usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+    log_info("build: %s %s", __DATE__, __TIME__);
     const char *config_path = NULL;
     const char *extra_preset_dir = NULL;
     bool force_fullscreen = false;
@@ -1533,6 +1977,20 @@ int main(int argc, char **argv)
      * ever created. */
     apply_reshape(a);
     setup_blit(a);
+
+    log_info("transition: soft_cut=%.2fs hard_cut_enabled=%d",
+             projectm_get_soft_cut_duration(a->projectm),
+             (int)projectm_get_hard_cut_enabled(a->projectm));
+
+    a->xfade_test = getenv("MILKDROP_XFADE_TEST") != NULL;
+    if (a->xfade_test)
+        log_info("xfade-test mode: auto preset change + centre-pixel sampling");
+
+    a->sample = getenv("MILKDROP_SAMPLE") != NULL;
+    if (a->sample)
+        log_info("sample mode: logging frame brightness every 0.5s");
+
+    a->ctl_fd = ctl_create(a);
 
     log_info("running. press q to quit");
 

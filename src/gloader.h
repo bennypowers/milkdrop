@@ -92,6 +92,7 @@ typedef unsigned char GLubyte;
 
 /* Texture object. */
 #define GL_TEXTURE0              0x84C0
+#define GL_TEXTURE1              0x84C1
 #define GL_TEXTURE_BINDING_2D    0x8759
 #define GL_TEXTURE_MIN_FILTER    0x2801
 #define GL_TEXTURE_MAG_FILTER    0x2800
@@ -141,6 +142,7 @@ typedef GLenum (*PFN_glCheckFramebufferStatus)(GLenum);
 typedef void (*PFN_glGenTextures)(GLsizei, GLuint *);
 typedef void (*PFN_glBindTexture)(GLenum, GLuint);
 typedef void (*PFN_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+typedef void (*PFN_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 typedef void (*PFN_glTexParameteri)(GLenum, GLenum, GLint);
 typedef void (*PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
 typedef void (*PFN_glClearColor)(GLfloat, GLfloat, GLfloat, GLfloat);
@@ -181,6 +183,8 @@ typedef void (*PFN_glUseProgram)(GLuint);
 typedef void (*PFN_glDeleteProgram)(GLuint);
 typedef GLint (*PFN_glGetUniformLocation)(GLuint, const GLchar *);
 typedef void (*PFN_glUniform1i)(GLint, GLint);
+typedef void (*PFN_glUniform1f)(GLint, GLfloat);
+typedef void (*PFN_glActiveTexture)(GLenum);
 
 /* Populated by gl_load_app_functions(). */
 extern PFN_glGenFramebuffers p_glGenFramebuffers;
@@ -190,6 +194,7 @@ extern PFN_glCheckFramebufferStatus p_glCheckFramebufferStatus;
 extern PFN_glGenTextures p_glGenTextures;
 extern PFN_glBindTexture p_glBindTexture;
 extern PFN_glTexImage2D p_glTexImage2D;
+extern PFN_glReadPixels p_glReadPixels;
 extern PFN_glTexParameteri p_glTexParameteri;
 extern PFN_glViewport p_glViewport;
 extern PFN_glClearColor p_glClearColor;
@@ -229,6 +234,8 @@ extern PFN_glUseProgram p_glUseProgram;
 extern PFN_glDeleteProgram p_glDeleteProgram;
 extern PFN_glGetUniformLocation p_glGetUniformLocation;
 extern PFN_glUniform1i p_glUniform1i;
+extern PFN_glUniform1f p_glUniform1f;
+extern PFN_glActiveTexture p_glActiveTexture;
 
 /* True when the loaded context advertises the given extension. */
 bool gl_has_extension(const char *name);
