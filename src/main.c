@@ -147,6 +147,7 @@ typedef struct {
     GtkWidget *browser_filter;
     GtkWidget *browser_scroller;
     GtkWidget *browser_stack;  /* grid <-> empty-state switch */
+    GtkWidget *browser_search_revealer; /* search row appears on type */
 
     /* Paths whose thumbnails are being generated for visible cells,
      * mapped to the widgets to update when generation lands. */
@@ -958,20 +959,30 @@ static const char *current_preset_path(app *a)
     return NULL;
 }
 
-static void on_favourite_button_clicked(GtkButton *button, gpointer user_data)
+static void on_favourite_button_toggled(GtkToggleButton *button,
+                                        gpointer user_data)
 {
-    (void)button;
+    /* The toggle flips on click; the membership change below re-sets the
+     * active state through update_favourite_button(), which blocks this
+     * handler so the two never fight. */
+    guint handler = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(button), "fav-handler"));
+    if (handler)
+        g_signal_handler_block(button, handler);
+
     app *a = user_data;
     const char *path = current_preset_path(a);
-    if (!path) {
+    if (path)
+        favourites_toggle(a, path);
+    else
         log_warn("favourites: no current preset");
-        return;
-    }
-    favourites_toggle(a, path);
+
+    if (handler)
+        g_signal_handler_unblock(button, handler);
 }
 
-/* Sync the header button icon with whether the current preset is a
- * favourite. Runs outside the render pass (idle callback, toggles). */
+/* Sync the header toggle with whether the current preset is a favourite.
+ * Runs outside the render pass (idle callback, toggles). */
 static void update_favourite_button(app *a)
 {
     if (!a->favourite_button)
@@ -980,7 +991,16 @@ static void update_favourite_button(app *a)
     const char *path = current_preset_path(a);
     bool fav = path && favourites_contains(a, path);
 
-    gtk_button_set_icon_name(GTK_BUTTON(a->favourite_button),
+    GtkToggleButton *button = GTK_TOGGLE_BUTTON(a->favourite_button);
+    guint handler = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(button), "fav-handler"));
+    if (handler)
+        g_signal_handler_block(button, handler);
+    gtk_toggle_button_set_active(button, fav);
+    if (handler)
+        g_signal_handler_unblock(button, handler);
+
+    gtk_button_set_icon_name(GTK_BUTTON(button),
                              fav ? "heart-filled-symbolic"
                                  : "heart-outline-symbolic");
     gtk_widget_set_tooltip_text(
@@ -2423,6 +2443,7 @@ static void on_browser_closed(GtkWidget *dialog, gpointer user_data)
     a->browser_filter = NULL;
     a->browser_scroller = NULL;
     a->browser_stack = NULL;
+    a->browser_search_revealer = NULL;
     if (a->browser_pending_thumbs) {
         g_hash_table_destroy(a->browser_pending_thumbs);
         a->browser_pending_thumbs = NULL;
@@ -2470,14 +2491,33 @@ static gboolean on_browser_key_pressed(GtkEventControllerKey *controller,
     char buf[8];
     g_unichar_to_utf8(ch, buf);
     gtk_editable_set_text(GTK_EDITABLE(a->browser_search), buf);
+    if (a->browser_search_revealer)
+        gtk_revealer_set_reveal_child(
+            GTK_REVEALER(a->browser_search_revealer), TRUE);
     gtk_widget_grab_focus(a->browser_search);
     return TRUE;
 }
 
-static gboolean browser_focus_search_idle(gpointer user_data)
+/* The search row follows the GNOME pattern: hidden until the user types.
+ * Text appearing reveals it; focus leaving an empty row hides it again. */
+static void on_browser_search_text_changed(GObject *entry, GParamSpec *pspec,
+                                           gpointer user_data)
 {
-    gtk_widget_grab_focus(GTK_WIDGET(user_data));
-    return G_SOURCE_REMOVE;
+    (void)pspec;
+    if (gtk_editable_get_text(GTK_EDITABLE(entry))[0] != '\0' &&
+        user_data)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(user_data), TRUE);
+}
+
+static void on_browser_search_focus_leave(GtkEventControllerFocus *c,
+                                          gpointer user_data)
+{
+    (void)c;
+    app *a = user_data;
+    if (a->browser_search && a->browser_search_revealer &&
+        gtk_editable_get_text(GTK_EDITABLE(a->browser_search))[0] == '\0')
+        gtk_revealer_set_reveal_child(
+            GTK_REVEALER(a->browser_search_revealer), FALSE);
 }
 
 static void show_preset_browser(app *a)
@@ -2492,6 +2532,12 @@ static void show_preset_browser(app *a)
     adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(header), FALSE);
 
     GtkWidget *search = gtk_search_entry_new();
+    GtkWidget *search_revealer = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(search_revealer),
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(search_revealer), 150);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(search_revealer), FALSE);
+    gtk_revealer_set_child(GTK_REVEALER(search_revealer), search);
 
     GtkWidget *filter = gtk_toggle_button_new();
     gtk_button_set_icon_name(GTK_BUTTON(filter), "heart-outline-symbolic");
@@ -2512,7 +2558,7 @@ static void show_preset_browser(app *a)
     gtk_widget_set_margin_end(search, 12);
     gtk_widget_set_margin_top(search, 8);
     gtk_widget_set_margin_bottom(search, 8);
-    gtk_box_append(GTK_BOX(content), search);
+    gtk_box_append(GTK_BOX(content), search_revealer);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
@@ -2530,7 +2576,7 @@ static void show_preset_browser(app *a)
     GtkWidget *grid = gtk_grid_view_new(sel, GTK_LIST_ITEM_FACTORY(factory));
     /* GtkGridView is not a GtkListView (the hierarchy changed in GTK 4.22);
      * use its own setters. */
-    gtk_grid_view_set_single_click_activate(GTK_GRID_VIEW(grid), FALSE);
+    gtk_grid_view_set_single_click_activate(GTK_GRID_VIEW(grid), TRUE);
     gtk_widget_set_vexpand(grid, TRUE);
     gtk_widget_set_hexpand(grid, TRUE);
 
@@ -2556,18 +2602,25 @@ static void show_preset_browser(app *a)
     g_signal_connect(key, "key-pressed", G_CALLBACK(on_browser_key_pressed), a);
     gtk_widget_add_controller(GTK_WIDGET(dialog), key);
 
-    /* Land the caret in search so typing works immediately. */
-    g_idle_add(browser_focus_search_idle, search);
-
     /* Track the open browser so favourites toggles can refresh the grid. */
     a->browser_view = grid;
     a->browser_search = search;
     a->browser_filter = filter;
     a->browser_scroller = scroller;
     a->browser_stack = stack;
+    a->browser_search_revealer = search_revealer;
 
     g_signal_connect(search, "search-changed",
                      G_CALLBACK(on_browser_search_changed), a);
+    g_signal_connect(search, "notify::text",
+                     G_CALLBACK(on_browser_search_text_changed),
+                     search_revealer);
+    {
+        GtkEventController *focus = gtk_event_controller_focus_new();
+        g_signal_connect(focus, "leave",
+                         G_CALLBACK(on_browser_search_focus_leave), a);
+        gtk_widget_add_controller(search, focus);
+    }
     g_signal_connect(filter, "toggled",
                      G_CALLBACK(on_browser_filter_toggled), a);
     g_signal_connect(grid, "activate", G_CALLBACK(on_browser_activate), dialog);
@@ -2751,13 +2804,20 @@ static void build_ui(app *a)
     g_signal_connect(browser_button, "clicked", G_CALLBACK(on_browser_clicked), a);
     adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), browser_button);
 
-    /* Favourite the currently playing preset; icon synced by
+    /* Favourite the currently playing preset; a toggle button whose active
+     * state mirrors membership (the regular header-bar pattern), synced by
      * update_favourite_button(). */
-    a->favourite_button = gtk_button_new_from_icon_name("heart-outline-symbolic");
+    a->favourite_button = gtk_toggle_button_new();
+    gtk_button_set_icon_name(GTK_BUTTON(a->favourite_button),
+                             "heart-outline-symbolic");
     gtk_widget_set_tooltip_text(a->favourite_button, "Add to favourites (s)");
-    gtk_widget_add_css_class(a->favourite_button, "flat");
-    g_signal_connect(a->favourite_button, "clicked",
-                     G_CALLBACK(on_favourite_button_clicked), a);
+    {
+        guint favh = g_signal_connect(a->favourite_button, "toggled",
+                                      G_CALLBACK(on_favourite_button_toggled),
+                                      a);
+        g_object_set_data(G_OBJECT(a->favourite_button), "fav-handler",
+                          GUINT_TO_POINTER(favh));
+    }
     adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), a->favourite_button);
 
     adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
