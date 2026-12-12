@@ -1578,7 +1578,11 @@ static void build_ui(app *a)
     /* The GL area fills the window; the header bar floats over it. */
     a->glarea = gtk_gl_area_new();
     gtk_gl_area_set_allowed_apis(GTK_GL_AREA(a->glarea), GDK_GL_API_GLES);
-    gtk_gl_area_set_required_version(GTK_GL_AREA(a->glarea), 3, 2);
+    /* ES 3.0 is the lowest common denominator: projectM requires shader
+     * language 3.00 and emits "#version 300 es" everywhere, and the blit
+     * path (300 es shaders, VAOs) needs nothing more. Asking for more only
+     * fails startup on drivers that legitimately meet the real requirement. */
+    gtk_gl_area_set_required_version(GTK_GL_AREA(a->glarea), 3, 0);
     gtk_gl_area_set_auto_render(GTK_GL_AREA(a->glarea), TRUE);
     g_signal_connect(a->glarea, "render", G_CALLBACK(on_render), a);
 
