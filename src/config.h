@@ -27,6 +27,7 @@ typedef struct {
     char sink_override[128];/* PipeWire node name prefix, "" for default. */
     bool idle_inhibit;      /* Hold an idle inhibitor while audio plays. */
     bool fullscreen;        /* Start fullscreen. */
+    bool autohide;          /* Auto-hide the header bar when idle. */
 } milkdrop_config;
 
 /* Load config from `path`. Missing file is not an error: defaults are

@@ -1,42 +1,32 @@
 #define _GNU_SOURCE
-#include <math.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
-#include <EGL/egl.h>
-#include <wayland-client.h>
-#include <wayland-egl.h>
-#include <xkbcommon/xkbcommon.h>
-
 #include <projectM-4/projectM.h>
+
+#include <adwaita.h>
+#include <gtk/gtk.h>
+#include <gdk/gdkkeysyms.h>
 
 #include "audio.h"
 #include "config.h"
-#include "egl_window.h"
 #include "gloader.h"
 #include "presets.h"
 #include "ring.h"
 #include "util.h"
-#include "fractional-scale-v1-client-protocol.h"
-#include "idle-inhibit-unstable-v1-client-protocol.h"
-#include "viewporter-client-protocol.h"
-#include "xdg-decoration-unstable-v1-client-protocol.h"
-
-void app_request_quit(void);
 
 #define APP_NAME "milkdrop"
+#define APP_ID "dev.bennyp.milkdrop"
 
 /* Idle throttle: after this many seconds without audio, drop to a low
  * frame rate. projectM keeps animating on wall-clock time, so a slow frame
@@ -45,18 +35,26 @@ void app_request_quit(void);
 #define IDLE_FPS 10
 
 /* Preset crossfade duration (seconds). The outgoing frame is held in a
- * snapshot texture and dissolved into the incoming preset over this long.
- * Kept short: the snapshot is a still, so a long dissolve would linger on a
- * frozen image. */
+ * snapshot texture and dissolved into the incoming preset over this long. */
 #define XFADE_DURATION 1.5
 
-/* How much audio to feed projectM per render, in frames. projectM buffers
- * internally (~576 samples/channel), so draining in modest chunks keeps the
- * render thread's work bounded. */
+/* How much audio to feed projectM per render, in frames. */
 #define MAX_FEED_FRAMES 1024
 
+/* Header bar auto-hide: seconds of no interaction before it fades out, and
+ * the crossfade duration of the reveal. */
+#define HEADER_HIDE_DELAY 2.5
+#define HEADER_REVEAL_MS 300
+
 typedef struct {
-    egl_window window;
+    /* GTK / libadwaita. */
+    AdwApplication *gtk_app;
+    AdwApplicationWindow *window;
+    GtkWidget *glarea;
+    GtkWidget *revealer;   /* wraps the header bar so it can fade out */
+    GtkWidget *headerbar;
+    GtkWidget *title_label;/* current preset name, in the header bar */
+
     milkdrop_config config;
     preset_playlist playlist;
     audio_capture audio;
@@ -74,99 +72,62 @@ typedef struct {
     GLint blit_mix_loc;
     bool has_vbo;
 
-    /* Preset crossfade: the outgoing frame is snapshotted into snap_texture
-     * at the moment of the change, projectM hard-cuts to the incoming preset
-     * (which is seeded from the outgoing image), and the blit shader dissolves
-     * snapshot -> live over XFADE_DURATION. u_mix=1 shows the snapshot, 0 the
-     * live frame. */
+    /* Preset crossfade: snapshot -> live dissolve in the blit shader. */
     GLuint snap_texture;
     bool xfade_active;
     double xfade_start;
 
-    /* projectM's output texture size (== the window size we set). NOT the
-     * mesh size: the mesh is the warp grid resolution, capped at 300 inside
-     * projectM; the rendered image is viewport-sized. */
+    /* projectM's output texture size (== the window size we set). */
     size_t render_width;
     size_t render_height;
 
-    /* Set once the user adjusts the mesh with the arrow keys; stops
-     * apply_reshape from overriding their choice on every resize. */
+    /* Set once the user adjusts the mesh with the arrow keys. */
     bool user_mesh_adjusted;
 
     /* Timing. */
     double start_time;
-    double last_frame_time;
     double last_idle_frame;
     uint64_t frame_count;
 
-    /* Input state. */
-    struct wl_keyboard *keyboard;
-    struct wl_pointer *pointer;
-    struct wl_touch *touch;
-    uint32_t pointer_x, pointer_y;      /* In surface coordinates. */
-    bool pointer_inside;
-
-    /* xkbcommon: wl_keyboard delivers raw keycodes, and the actions are
-     * defined on keysyms, so we translate. The keymap arrives with the
-     * keyboard and can change (layout switch). */
-    struct xkb_context *xkb_context;
-    struct xkb_keymap *xkb_keymap;
-    struct xkb_state *xkb_state;
-
-    /* Idle inhibitor. */
-    struct zwp_idle_inhibit_manager_v1 *idle_manager;
-    struct zwp_idle_inhibitor_v1 *inhibitor;
-
-    /* Fractional scale. */
-    struct wp_fractional_scale_manager_v1 *fractional_manager;
-    struct wp_fractional_scale_v1 *fractional_scale;
+    /* Header bar auto-hide state. */
+    bool autohide;
+    bool header_visible;
+    double last_interaction;  /* monotonic seconds of the last input */
+    bool want_hide;           /* pointer left the render area */
+    bool pointer_over_header; /* pointer is over the header bar */
 
     /* Lifecycle. */
     volatile bool quit;
-
-    /* Set by the frame callback; drives the render loop. */
-    struct wl_callback *frame_callback;
-    bool frame_ready;
+    bool init_done;           /* GL/projectM set up on the first render */
+    guint tick_source;        /* render/auto-hide pacing timeout */
 
     /* Current preset label for logging. */
     char status[256];
 
-    /* Control socket (testing IPC): a Unix-domain listener in
-     * $XDG_RUNTIME_DIR so presets can be changed and frames dumped without
-     * a keyboard or window focus. -1 when disabled. */
+    /* Control socket (testing IPC). */
     int ctl_fd;
     char ctl_path[192];
 
-    /* xfade diagnostics (MILKDROP_XFADE_TEST=1): auto-change the preset a
-     * couple of seconds in, then sample the centre pixel of the render FBO
-     * so a log shows whether the transition blends or snaps to black. */
+    /* xfade diagnostics (MILKDROP_XFADE_TEST=1). */
     bool xfade_test;
     bool xfade_changed;
     double xfade_change_at;
     double last_xfade_sample;
 
-    /* Continuous brightness sampling (MILKDROP_SAMPLE=1): log whole-frame
-     * brightness twice a second so a log shows exactly when the picture
-     * goes blank during an IPC-triggered change. */
+    /* Continuous brightness sampling (MILKDROP_SAMPLE=1). */
     bool sample;
     double last_sample_t;
 } app;
 
 static app *g_app = NULL;
 
-/* Defined in the input section below; attached to the seat at bind time
- * because wl_seat pushes capabilities immediately and offers no way to
- * fetch them afterwards. */
-static const struct wl_seat_listener seat_listener;
-
-void app_request_quit(void)
-{
-    if (g_app)
-        g_app->quit = true;
-}
+/* Forward declarations for the mutually-referencing pieces below. */
+static void apply_preset_change(app *a, const char *path);
+static void set_header_visible(app *a, bool visible);
+static void request_quit(app *a) { a->quit = true; }
 
 /* projectM logs through this. Without it, a failed create() gives no
- * indication of why, which makes GL/probe problems very hard to diagnose. */
+ * indication of why. */
 static void projectm_log(const char *message, projectm_log_level level, void *user_data)
 {
     (void)user_data;
@@ -185,618 +146,52 @@ static void projectm_log(const char *message, projectm_log_level level, void *us
 }
 
 /* ------------------------------------------------------------------------ */
-/* Registry                                                                  */
+/* Title / header helpers                                                    */
 /* ------------------------------------------------------------------------ */
 
-typedef struct {
-    window_protocols protocols;
-    struct wl_output *output;
-    struct zxdg_decoration_manager_v1 *decoration;
-    struct wp_fractional_scale_manager_v1 *fractional;
-    struct zwp_idle_inhibit_manager_v1 *idle_manager;
-    bool have_output;
-} registry_state;
-
-static void registry_global(void *data, struct wl_registry *registry,
-                            uint32_t name, const char *interface, uint32_t version)
+/* Show the current preset's file name (without extension) as the window
+ * title. Runs on the main thread only (key/ctl/init paths). */
+static void update_title(app *a, const char *path)
 {
-    registry_state *rs = data;
-
-    if (strcmp(interface, wl_compositor_interface.name) == 0) {
-        rs->protocols.compositor = wl_registry_bind(registry, name,
-                                                    &wl_compositor_interface,
-                                                    version < 4 ? version : 4);
-    } else if (strcmp(interface, wl_seat_interface.name) == 0) {
-        rs->protocols.seat = wl_registry_bind(registry, name, &wl_seat_interface,
-                                              version < 5 ? version : 5);
-        /* Capabilities are pushed right after the bind; a listener attached
-         * later would miss the event and no input objects would exist. */
-        if (rs->protocols.seat && g_app)
-            wl_seat_add_listener(rs->protocols.seat, &seat_listener, g_app);
-    } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
-        rs->protocols.wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface,
-                                                 version < 1 ? version : 1);
-    } else if (strcmp(interface, wp_viewporter_interface.name) == 0) {
-        rs->protocols.viewporter = wl_registry_bind(registry, name,
-                                                    &wp_viewporter_interface,
-                                                    version < 1 ? version : 1);
-    } else if (strcmp(interface, wl_output_interface.name) == 0) {
-        if (!rs->have_output) {
-            rs->output = wl_registry_bind(registry, name, &wl_output_interface,
-                                          version < 2 ? version : 2);
-            rs->have_output = true;
-        }
-    } else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) == 0) {
-        rs->decoration = wl_registry_bind(registry, name,
-                                          &zxdg_decoration_manager_v1_interface,
-                                          version < 1 ? version : 1);
-    } else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0) {
-        rs->fractional = wl_registry_bind(registry, name,
-                                          &wp_fractional_scale_manager_v1_interface,
-                                          version < 1 ? version : 1);
-    } else if (strcmp(interface, zwp_idle_inhibit_manager_v1_interface.name) == 0) {
-        rs->idle_manager = wl_registry_bind(registry, name,
-                                            &zwp_idle_inhibit_manager_v1_interface,
-                                            version < 1 ? version : 1);
-    }
-}
-
-static void registry_remove(void *data, struct wl_registry *registry, uint32_t name)
-{
-    (void)data;
-    (void)registry;
-    (void)name;
-    /* Globals only disappear on compositor shutdown; there is nothing useful
-     * to do mid-run, and tearing down the window here would race the render
-     * loop. Let the toplevel close event end the app instead. */
-}
-
-static const struct wl_registry_listener registry_listener = {
-    .global = registry_global,
-    .global_remove = registry_remove,
-};
-
-/* ------------------------------------------------------------------------ */
-/* Keyboard                                                                  */
-/* ------------------------------------------------------------------------ */
-
-static void load_current_preset(app *a);
-
-/* Load a preset with our own crossfade, logging the call's timing.
- *
- * projectM's built-in soft-cut transition rendered blank on this setup, so
- * we bypass it: snapshot the outgoing frame, hard-cut to the incoming preset
- * (which projectM seeds from the outgoing image because presetStartClean is
- * false, so both sides of the dissolve begin from the same picture), then
- * dissolve snapshot -> live in the blit shader over XFADE_DURATION. */
-static void apply_preset_change(app *a, const char *path)
-{
-    double t0 = monotonic_seconds();
-
-    /* Snapshot the frame currently on screen. blit_fbo holds the outgoing
-     * preset's last render. glReadPixels + upload is used rather than
-     * glCopyTexImage2D because the former is already proven on this driver;
-     * a silently-failing copy would leave a black snapshot and reproduce the
-     * very black flash we are fixing. One capture per change, so the CPU
-     * round-trip is negligible next to the dissolve. */
-    bool snapshotted = false;
-    if (a->render_width > 0 && a->render_height > 0 && p_glReadPixels && p_glTexImage2D) {
-        GLsizei w = (GLsizei)a->render_width;
-        GLsizei h = (GLsizei)a->render_height;
-        unsigned char *buf = malloc((size_t)w * (size_t)h * 4);
-        if (buf) {
-            p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
-            p_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
-            p_glBindTexture(GL_TEXTURE_2D, a->snap_texture);
-            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
-                           GL_UNSIGNED_BYTE, buf);
-            p_glBindTexture(GL_TEXTURE_2D, 0);
-            free(buf);
-            snapshotted = true;
-        }
-    }
-
-    log_info("transition: start -> %s", path);
-    projectm_load_preset_file(a->projectm, path, false); /* hard cut */
-
-    if (snapshotted) {
-        log_info("transition: hard-cut loaded in %.2fs; dissolving over %.1fs",
-                 monotonic_seconds() - t0, XFADE_DURATION);
-        a->xfade_active = true;
-        a->xfade_start = monotonic_seconds();
-    } else {
-        /* No usable snapshot: a plain hard cut beats dissolving from a stale
-         * or black frame. */
-        log_info("transition: hard-cut loaded in %.2fs (snapshot unavailable)",
-                 monotonic_seconds() - t0);
-    }
-    snprintf(a->status, sizeof(a->status), "%s", path);
-}
-
-static void handle_key(app *a, uint32_t key, uint32_t state)
-{
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
+    if (!a->title_label || !path)
         return;
 
-    switch (key) {
-    case XKB_KEY_q:
-    case XKB_KEY_Escape:
-        a->quit = true;
-        break;
-    case XKB_KEY_f:
-        egl_window_set_fullscreen(&a->window, !a->window.fullscreen);
-        break;
-    case XKB_KEY_n: {
-        const char *path = preset_playlist_next(&a->playlist);
-        if (path)
-            apply_preset_change(a, path);
-        else
-            log_warn("no presets loaded");
-        break;
-    }
-    case XKB_KEY_p: {
-        const char *path = preset_playlist_prev(&a->playlist);
-        if (path)
-            apply_preset_change(a, path);
-        break;
-    }
-    case XKB_KEY_r: {
-        unsigned seed = (unsigned)(monotonic_seconds() * 1000.0) ^ (unsigned)getpid();
-        const char *path = preset_playlist_random(&a->playlist, seed);
-        if (path)
-            apply_preset_change(a, path);
-        break;
-    }
-    case XKB_KEY_Up: {
-        float s = projectm_get_beat_sensitivity(a->projectm) + 0.1f;
-        if (s > 4.0f)
-            s = 4.0f;
-        projectm_set_beat_sensitivity(a->projectm, s);
-        log_info("beat sensitivity: %.2f", s);
-        break;
-    }
-    case XKB_KEY_Down: {
-        float s = projectm_get_beat_sensitivity(a->projectm) - 0.1f;
-        if (s < 0.1f)
-            s = 0.1f;
-        projectm_set_beat_sensitivity(a->projectm, s);
-        log_info("beat sensitivity: %.2f", s);
-        break;
-    }
-    case XKB_KEY_Left: {
-        size_t w = 0, h = 0;
-        projectm_get_mesh_size(a->projectm, &w, &h);
-        if (w > 16) {
-            projectm_set_mesh_size(a->projectm, w - 16, h);
-            a->user_mesh_adjusted = true;
-        }
-        log_info("mesh size: %zux%zu", w - 16, h);
-        break;
-    }
-    case XKB_KEY_Right: {
-        size_t w = 0, h = 0;
-        projectm_get_mesh_size(a->projectm, &w, &h);
-        if (w < 512) {
-            projectm_set_mesh_size(a->projectm, w + 16, h);
-            a->user_mesh_adjusted = true;
-        }
-        log_info("mesh size: %zux%zu", w + 16, h);
-        break;
-    }
-    default:
-        break;
-    }
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+
+    char label[256];
+    snprintf(label, sizeof(label), "%s", base);
+    char *dot = strrchr(label, '.');
+    if (dot && dot != label)
+        *dot = '\0';
+
+    gtk_label_set_text(GTK_LABEL(a->title_label), label);
 }
 
-static void keyboard_keymap(void *data, struct wl_keyboard *kb,
-                            uint32_t format, int32_t fd, uint32_t size)
+static void set_header_visible(app *a, bool visible)
 {
-    app *a = data;
-    (void)kb;
+    if (visible)
+        a->last_interaction = monotonic_seconds();
 
-    /* The keymap translates raw keycodes to keysyms; without it, "q" would
-     * mean whatever keycode 24 happens to be on this layout. */
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
-        log_warn("keyboard: unsupported keymap format %u", format);
-        if (fd >= 0)
-            close(fd);
-        return;
-    }
-
-    char *map = malloc(size + 1);
-    if (!map) {
-        if (fd >= 0)
-            close(fd);
-        return;
-    }
-
-    {
-        struct stat st;
-        if (fstat(fd, &st) == 0)
-            log_debug("keymap fd %d: size %lld", fd, (long long)st.st_size);
-    }
-
-    /* The keymap fd is a memfd; read it fully. Reset the offset first: the
-     * fd arrives shared and some stacks hand it over with the file position
-     * already at the end. */
-    if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
-        log_debug("keymap: lseek failed: %s", strerror(errno));
-
-    size_t done = 0;
-    while (done < size) {
-        ssize_t got = read(fd, map + done, size - done);
-        if (got < 0) {
-            if (errno == EINTR)
-                continue;
-            log_error("keyboard: keymap read failed: %s", strerror(errno));
-            free(map);
-            close(fd);
-            return;
-        }
-        if (got == 0)
-            break;
-        done += (size_t)got;
-    }
-    close(fd);
-
-    if (done != size) {
-        log_error("keyboard: short keymap read (%zu of %u)", done, size);
-        free(map);
-        return;
-    }
-    map[size] = '\0';
-
-    if (!a->xkb_context)
-        a->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!a->xkb_context) {
-        log_error("keyboard: xkb_context_new failed");
-        free(map);
-        return;
-    }
-
-    struct xkb_keymap *keymap =
-        xkb_keymap_new_from_string(a->xkb_context, map,
-                                   XKB_KEYMAP_FORMAT_TEXT_V1,
-                                   XKB_KEYMAP_COMPILE_NO_FLAGS);
-    free(map);
-
-    if (!keymap) {
-        log_error("keyboard: keymap compile failed");
-        return;
-    }
-
-    struct xkb_state *state = xkb_state_new(keymap);
-    if (!state) {
-        log_error("keyboard: xkb_state_new failed");
-        xkb_keymap_unref(keymap);
-        return;
-    }
-
-    xkb_keymap_unref(a->xkb_keymap);
-    xkb_state_unref(a->xkb_state);
-    a->xkb_keymap = keymap;
-    a->xkb_state = state;
-
-    log_info("keyboard: keymap installed");
-}
-
-static void keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
-                           struct wl_surface *surface, struct wl_array *keys)
-{
-    (void)data; (void)kb; (void)serial; (void)surface; (void)keys;
-    log_info("keyboard: entered");
-}
-
-static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
-                           struct wl_surface *surface)
-{
-    (void)data; (void)kb; (void)serial; (void)surface;
-}
-
-static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
-                         uint32_t time, uint32_t key, uint32_t state)
-{
-    app *a = data;
-    (void)serial; (void)time; (void)kb;
-
-    /* wl_keyboard delivers the raw kernel keycode; xkbcommon keycodes are
-     * kernel + 8. Translating without the offset maps every key to
-     * whatever sits eight positions earlier in the map: f became p,
-     * n became backtick, arrows became F-keys. */
-    xkb_keysym_t keysym = XKB_KEY_NoSymbol;
-    if (a->xkb_state)
-        keysym = xkb_state_key_get_one_sym(a->xkb_state, key + 8);
-
-    /* Debug-level: useful when chasing input problems, too noisy for normal
-     * running (fires on every keypress). */
-    char kname[32] = "?";
-    if (keysym != XKB_KEY_NoSymbol)
-        xkb_keysym_get_name(keysym, kname, sizeof(kname));
-    log_debug("key: keycode %u (xkb %u) keysym %u '%s' state %u", key, key + 8,
-              (unsigned)keysym, kname, state);
-
-    if (keysym == XKB_KEY_NoSymbol)
+    if (a->header_visible == visible)
         return;
 
-    handle_key(a, keysym, state);
+    a->header_visible = visible;
+    gtk_revealer_set_reveal_child(GTK_REVEALER(a->revealer), visible);
 }
 
-static void keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
-                               uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group)
+/* Any input (key, pointer over the render area) brings the header bar back
+ * and restarts the idle timer. */
+static void touch_header(app *a)
 {
-    (void)data; (void)kb; (void)serial; (void)dep; (void)lat; (void)lock; (void)group;
-}
-
-static void keyboard_repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay)
-{
-    (void)data; (void)kb; (void)rate; (void)delay;
-}
-
-static const struct wl_keyboard_listener keyboard_listener = {
-    .keymap = keyboard_keymap,
-    .enter = keyboard_enter,
-    .leave = keyboard_leave,
-    .key = keyboard_key,
-    .modifiers = keyboard_modifiers,
-    .repeat_info = keyboard_repeat,
-};
-
-/* ------------------------------------------------------------------------ */
-/* Pointer / touch                                                           */
-/* ------------------------------------------------------------------------ */
-
-static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
-                          struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy)
-{
-    app *a = data;
-    (void)p; (void)serial; (void)surface;
-    a->pointer_inside = true;
-    a->pointer_x = (uint32_t)wl_fixed_to_double(sx);
-    a->pointer_y = (uint32_t)wl_fixed_to_double(sy);
-}
-
-static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial,
-                          struct wl_surface *surface)
-{
-    app *a = data;
-    (void)p; (void)serial; (void)surface;
-    a->pointer_inside = false;
-    projectm_touch_destroy_all(a->projectm);
-}
-
-static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time,
-                           wl_fixed_t sx, wl_fixed_t sy)
-{
-    app *a = data;
-    (void)p; (void)time;
-    a->pointer_x = (uint32_t)wl_fixed_to_double(sx);
-    a->pointer_y = (uint32_t)wl_fixed_to_double(sy);
-}
-
-static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
-                           uint32_t time, uint32_t button, uint32_t state)
-{
-    app *a = data;
-    (void)p; (void)serial; (void)time; (void)button;
-
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        double nx = (double)a->pointer_x / (double)a->window.width;
-        double ny = (double)a->pointer_y / (double)a->window.height;
-        projectm_touch(a->projectm, (float)nx, (float)ny, 500,
-                       PROJECTM_TOUCH_TYPE_RANDOM);
-    } else {
-        projectm_touch_destroy_all(a->projectm);
-    }
-}
-
-static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time,
-                         uint32_t axis, wl_fixed_t value)
-{
-    (void)data; (void)p; (void)time; (void)axis; (void)value;
-}
-
-static void pointer_frame(void *data, struct wl_pointer *p)
-{
-    (void)data; (void)p;
-}
-
-static void pointer_axis_source(void *data, struct wl_pointer *p, uint32_t src)
-{
-    (void)data; (void)p; (void)src;
-}
-
-static void pointer_axis_stop(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis)
-{
-    (void)data; (void)p; (void)time; (void)axis;
-}
-
-static void pointer_axis_discrete(void *data, struct wl_pointer *p, uint32_t axis, int32_t discrete)
-{
-    (void)data; (void)p; (void)axis; (void)discrete;
-}
-
-static const struct wl_pointer_listener pointer_listener = {
-    .enter = pointer_enter,
-    .leave = pointer_leave,
-    .motion = pointer_motion,
-    .button = pointer_button,
-    .axis = pointer_axis,
-    .frame = pointer_frame,
-    .axis_source = pointer_axis_source,
-    .axis_stop = pointer_axis_stop,
-    .axis_discrete = pointer_axis_discrete,
-};
-
-static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time,
-                       struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
-{
-    app *a = data;
-    (void)t; (void)serial; (void)time; (void)surface; (void)id;
-
-    double nx = wl_fixed_to_double(x) / (double)a->window.width;
-    double ny = wl_fixed_to_double(y) / (double)a->window.height;
-    projectm_touch(a->projectm, (float)nx, (float)ny, 500,
-                   PROJECTM_TOUCH_TYPE_RANDOM);
-}
-
-static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
-{
-    app *a = data;
-    (void)t; (void)serial; (void)time; (void)id;
-    projectm_touch_destroy_all(a->projectm);
-}
-
-static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id,
-                         wl_fixed_t x, wl_fixed_t y)
-{
-    app *a = data;
-    (void)t; (void)time; (void)id;
-    double nx = wl_fixed_to_double(x) / (double)a->window.width;
-    double ny = wl_fixed_to_double(y) / (double)a->window.height;
-    projectm_touch_drag(a->projectm, (float)nx, (float)ny, 500);
-}
-
-static void touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
-static void touch_cancel(void *data, struct wl_touch *t) { (void)data; (void)t; }
-static void touch_shape(void *data, struct wl_touch *t, int32_t id,
-                        wl_fixed_t major, wl_fixed_t minor)
-{
-    (void)data; (void)t; (void)id; (void)major; (void)minor;
-}
-static void touch_orientation(void *data, struct wl_touch *t, int32_t id,
-                              wl_fixed_t orientation)
-{
-    (void)data; (void)t; (void)id; (void)orientation;
-}
-
-static const struct wl_touch_listener touch_listener = {
-    .down = touch_down,
-    .up = touch_up,
-    .motion = touch_motion,
-    .frame = touch_frame,
-    .cancel = touch_cancel,
-    .shape = touch_shape,
-    .orientation = touch_orientation,
-};
-
-/* ------------------------------------------------------------------------ */
-/* Seat                                                                      */
-/* ------------------------------------------------------------------------ */
-
-static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabilities)
-{
-    app *a = data;
-
-    log_info("seat: capabilities %s%s%s",
-             (capabilities & WL_SEAT_CAPABILITY_POINTER) ? "pointer " : "",
-             (capabilities & WL_SEAT_CAPABILITY_KEYBOARD) ? "keyboard " : "",
-             (capabilities & WL_SEAT_CAPABILITY_TOUCH) ? "touch" : "");
-
-    if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !a->keyboard) {
-        a->keyboard = wl_seat_get_keyboard(seat);
-        if (a->keyboard)
-            wl_keyboard_add_listener(a->keyboard, &keyboard_listener, a);
-    }
-    if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !a->pointer) {
-        a->pointer = wl_seat_get_pointer(seat);
-        if (a->pointer)
-            wl_pointer_add_listener(a->pointer, &pointer_listener, a);
-    }
-    if ((capabilities & WL_SEAT_CAPABILITY_TOUCH) && !a->touch) {
-        a->touch = wl_seat_get_touch(seat);
-        if (a->touch) {
-            wl_touch_add_listener(a->touch, &touch_listener, a);
-            wl_surface_set_input_region(a->window.surface, NULL);
-        }
-    }
-}
-
-static void seat_name(void *data, struct wl_seat *seat, const char *name)
-{
-    (void)data; (void)seat; (void)name;
-}
-
-static const struct wl_seat_listener seat_listener = {
-    .capabilities = seat_capabilities,
-    .name = seat_name,
-};
-
-/* ------------------------------------------------------------------------ */
-/* Frame callback                                                            */
-/* ------------------------------------------------------------------------ */
-
-static void frame_done(void *data, struct wl_callback *callback, uint32_t callback_data)
-{
-    app *a = data;
-    (void)callback;
-    (void)callback_data;
-    a->frame_ready = true;
-    wl_callback_destroy(callback);
-    a->frame_callback = NULL;
-}
-
-static const struct wl_callback_listener frame_listener = {
-    .done = frame_done,
-};
-
-/* ------------------------------------------------------------------------ */
-/* Fractional scale                                                          */
-/* ------------------------------------------------------------------------ */
-
-static void fractional_scale_preferred(void *data,
-                                       struct wp_fractional_scale_v1 *fs,
-                                       uint32_t scale_120)
-{
-    app *a = data;
-    (void)fs;
-
-    /* The protocol sends the scale as a uint in 1/120 units. */
-    if (scale_120 == 0)
-        return;
-
-    if ((int32_t)scale_120 != a->window.fractional_scale) {
-        log_info("fractional scale: %.2fx", (double)scale_120 / 120.0);
-        egl_window_set_fractional_scale(&a->window, scale_120);
-    }
-}
-
-static const struct wp_fractional_scale_v1_listener fractional_scale_listener = {
-    .preferred_scale = fractional_scale_preferred,
-};
-
-/* ------------------------------------------------------------------------ */
-/* Preset loading                                                            */
-/* ------------------------------------------------------------------------ */
-
-static void load_current_preset(app *a)
-{
-    const char *path = preset_playlist_first(&a->playlist,
-                                             (unsigned)(monotonic_seconds() * 1000.0));
-    if (!path) {
-        /* No presets found. projectM's "idle://" URL loads its built-in
-         * idle preset, which is a better first impression than a blank
-         * window. The URL must carry a filename with an extension:
-         * projectM picks a preset factory by extension, and a bare
-         * "idle://" resolves to no factory at all. */
-        log_warn("no presets found; loading the built-in idle preset");
-        projectm_load_preset_file(a->projectm, "idle://idle.milk", false);
-        snprintf(a->status, sizeof(a->status), "idle");
-        return;
-    }
-
-    projectm_load_preset_file(a->projectm, path, false);
-    snprintf(a->status, sizeof(a->status), "%s", path);
-    log_info("preset: %s", path);
+    set_header_visible(a, true);
 }
 
 /* ------------------------------------------------------------------------ */
 /* GL blit setup                                                             */
 /* ------------------------------------------------------------------------ */
 
-/* A single fullscreen triangle. Two triangles would need an index buffer or
- * a seam-prone quad; one triangle covering the viewport avoids both. The
- * texture coordinates are derived in the shader from the clip-space
- * position, so only positions live in the vertex buffer. */
+/* A single fullscreen triangle. */
 static const float k_triangle[] = {
     -1.0f, -1.0f,
      3.0f, -1.0f,
@@ -873,16 +268,9 @@ static bool setup_blit(app *a)
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    /* Give the texture storage before attaching it. A texture with no level 0
-     * allocation makes the framebuffer incomplete (status
-     * GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT). The size is a starting guess;
-     * update_blit_texture() reallocates it to projectM's mesh on the first
-     * frame. */
     p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1280, 720, 0,
                    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 
-    /* Attach the texture as this FBO's color target. projectM renders into
-     * the framebuffer we hand it, so the FBO must be complete. */
     p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
     if (p_glFramebufferTexture2D)
         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -890,7 +278,7 @@ static bool setup_blit(app *a)
 
     if (p_glCheckFramebufferStatus) {
         GLenum status = p_glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        if (status != 0x8CD5 /* GL_FRAMEBUFFER_COMPLETE */) {
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
             log_error("blit: framebuffer incomplete (status 0x%x)", status);
             return false;
         }
@@ -898,8 +286,6 @@ static bool setup_blit(app *a)
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    /* Shader program. GLES core profiles reject draws with no program bound,
-     * so this is not optional: without it the window stays black. */
     GLuint vs = compile_stage(GL_VERTEX_SHADER, k_blit_vs);
     GLuint fs = compile_stage(GL_FRAGMENT_SHADER, k_blit_fs);
     if (!vs || !fs) {
@@ -942,10 +328,7 @@ static bool setup_blit(app *a)
     a->blit_prev_loc = p_glGetUniformLocation(a->blit_program, "u_prev");
     a->blit_mix_loc = p_glGetUniformLocation(a->blit_program, "u_mix");
 
-    /* Snapshot texture for the preset crossfade. Allocate a 1x1 placeholder
-     * so the blit shader always has a valid u_prev to sample even before the
-     * first change (u_mix is 0 then, so it contributes nothing). The first
-     * real capture resizes it via glCopyTexImage2D. */
+    /* Snapshot texture for the preset crossfade (1x1 placeholder). */
     if (p_glGenTextures) {
         p_glGenTextures(1, &a->snap_texture);
         if (a->snap_texture && p_glBindTexture && p_glTexImage2D) {
@@ -981,35 +364,29 @@ static bool setup_blit(app *a)
     return true;
 }
 
-static void free_blit(app *a)
-{
-    if (p_glDeleteFramebuffers && a->blit_fbo)
-        p_glDeleteFramebuffers(1, &a->blit_fbo);
-    if (p_glDeleteTextures && a->blit_texture)
-        p_glDeleteTextures(1, &a->blit_texture);
-    if (p_glDeleteTextures && a->snap_texture)
-        p_glDeleteTextures(1, &a->snap_texture);
-    if (p_glDeleteBuffers && a->blit_vbo)
-        p_glDeleteBuffers(1, &a->blit_vbo);
-    if (p_glDeleteVertexArrays && a->blit_vao)
-        p_glDeleteVertexArrays(1, &a->blit_vao);
-    if (p_glDeleteProgram && a->blit_program)
-        p_glDeleteProgram(a->blit_program);
+/* NOTE: there is deliberately no explicit GL teardown. By the time the
+ * application exits the GL context is gone, and projectM/blit objects are
+ * reclaimed by the driver on process exit. Tearing them down would require a
+ * current context, which no longer exists at shutdown. */
 
-    a->blit_fbo = 0;
-    a->blit_texture = 0;
-    a->blit_vbo = 0;
-    a->blit_vao = 0;
-    a->blit_program = 0;
+/* The GL surface is sized in physical pixels: the widget allocation times
+ * the monitor scale factor. This replaces the old egl_window_buffer_size. */
+static void gl_area_buffer_size(app *a, int *w, int *h)
+{
+    GtkWidget *area = a->glarea;
+    int scale = gtk_widget_get_scale_factor(area);
+    if (scale < 1)
+        scale = 1;
+    *w = gtk_widget_get_width(area) * scale;
+    *h = gtk_widget_get_height(area) * scale;
 }
 
-/* Bind projectM's rendered texture and draw it to the window, applying the
- * configured scaling mode. The destination is the EGL buffer size (logical
- * size x fractional scale); the viewport maps that back to logical space. */
+/* Bind projectM's rendered texture and draw it to the GL area, applying the
+ * configured scaling mode. */
 static void blit_to_window(app *a)
 {
     int buf_w, buf_h;
-    egl_window_buffer_size(&a->window, &buf_w, &buf_h);
+    gl_area_buffer_size(a, &buf_w, &buf_h);
 
     if (buf_w <= 0 || buf_h <= 0)
         return;
@@ -1024,18 +401,12 @@ static void blit_to_window(app *a)
     if (tex_w == 0 || tex_h == 0)
         return;
 
-    /* Letterbox / stretch / integer-scale the source rectangle inside the
-     * buffer. This is the whole point of rendering to our own FBO instead of
-     * letting projectM draw to the default framebuffer. */
     double scale_x = (double)buf_w / (double)tex_w;
     double scale_y = (double)buf_h / (double)tex_h;
     double scale = scale_x;
 
     switch (a->config.scaling) {
     case SCALING_FILL:
-        /* Stretch: use both axes independently. Approximated by scaling to
-         * the larger axis and letting the viewport mapping correct it;
-         * exact stretch needs a source rectangle, which we do not set. */
         scale = scale_x > scale_y ? scale_x : scale_y;
         break;
     case SCALING_INTEGER:
@@ -1061,8 +432,6 @@ static void blit_to_window(app *a)
     if (!a->has_vbo || !a->blit_program)
         return;
 
-    /* Crossfade mix: 1 = snapshot (outgoing preset), 0 = live (incoming).
-     * Ramps 1 -> 0 over XFADE_DURATION once a change is in flight. */
     float mix = 0.0f;
     if (a->xfade_active) {
         double progress = (monotonic_seconds() - a->xfade_start) / XFADE_DURATION;
@@ -1073,11 +442,7 @@ static void blit_to_window(app *a)
         }
     }
 
-    /* Draw through the shader program: GLES core profiles refuse draws with
-     * no program bound, which would otherwise leave the window black. */
     p_glUseProgram(a->blit_program);
-    /* Bind explicitly to unit 0: projectM's render leaves the active texture
-     * unit unspecified, but u_tex points at unit 0. */
     if (p_glActiveTexture)
         p_glActiveTexture(GL_TEXTURE0);
     p_glBindTexture(GL_TEXTURE_2D, a->blit_texture);
@@ -1100,14 +465,11 @@ static void blit_to_window(app *a)
     if (p_glBindVertexArray)
         p_glBindVertexArray(0);
 }
+
 /* ------------------------------------------------------------------------ */
 /* Audio feeding                                                             */
 /* ------------------------------------------------------------------------ */
 
-/* Drain the ring into projectM. Called on the render thread, which is the
- * only place pcm_add_* is allowed to run: the headers document callback
- * threading but not pcm_add_* thread safety, so the ring is the only
- * cross-thread surface. */
 static void feed_audio(app *a)
 {
     static float scratch[MAX_FEED_FRAMES * 2];
@@ -1129,9 +491,6 @@ static void feed_audio(app *a)
 /* Render                                                                    */
 /* ------------------------------------------------------------------------ */
 
-/* Reallocate the blit texture to match projectM's output size, which is the
- * window size we set (not the mesh size — that is the warp grid). MilkDrop
- * presets and window resizes change it, so this runs every frame. */
 static void update_blit_texture(app *a)
 {
     size_t tex_w = 0, tex_h = 0;
@@ -1151,10 +510,6 @@ static void update_blit_texture(app *a)
     }
 }
 
-/* Diagnostics for MILKDROP_XFADE_TEST=1: fire one smooth preset change a
- * couple of seconds in, then sample whole-frame brightness so the log shows
- * whether the transition blends, snaps to black, or the preset is simply
- * dark at the sampled point. */
 static void xfade_log_frame(app *a, double since_change)
 {
     size_t w = a->render_width, h = a->render_height;
@@ -1165,7 +520,6 @@ static void xfade_log_frame(app *a, double since_change)
     unsigned char *buf = malloc(npix * 4);
     if (!buf)
         return;
-    /* projectM's render leaves an unknown framebuffer bound; read from ours. */
     p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
     p_glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
 
@@ -1195,7 +549,7 @@ static void xfade_probe(app *a)
     if (!a->xfade_changed) {
         if (now - a->last_xfade_sample >= 0.5) {
             a->last_xfade_sample = now;
-            xfade_log_frame(a, now - 2.0); /* negative = before the change */
+            xfade_log_frame(a, now - 2.0);
         }
         if (now >= 2.0) {
             const char *path = preset_playlist_next(&a->playlist);
@@ -1222,24 +576,15 @@ static void xfade_probe(app *a)
     xfade_log_frame(a, since);
 }
 
+/* Render one frame into the GL area's default framebuffer. GtkGLArea
+ * presents (swaps) after the render signal returns, so there is no explicit
+ * swap here anymore. */
 static void render_frame(app *a)
 {
-    /* 1. Hand any buffered audio to projectM. */
     feed_audio(a);
 
-    /* 2. Always feed wall-clock seconds. projectM uses this for preset
-     *    transitions and time-based effects, so it must keep advancing in
-     *    real time even when the frame rate drops while idle. */
     projectm_set_frame_time(a->projectm, monotonic_seconds() - a->start_time);
 
-    /* 3. Render projectM into our FBO, which owns blit_texture as its color
-     *    attachment. Keeping the render target ours is what buys letterboxing
-     *    and integer scaling in the blit pass.
-     *
-     *    Unbind the texture first: blit_texture is attached to blit_fbo, and
-     *    leaving it bound to the active texture unit while projectM renders
-     *    into that FBO is a read/write feedback loop (GL_INVALID_OPERATION
-     *    on strict drivers, garbage on lenient ones). */
     update_blit_texture(a);
 
     p_glBindTexture(GL_TEXTURE_2D, 0);
@@ -1261,83 +606,86 @@ static void render_frame(app *a)
     if (err != GL_NO_ERROR)
         log_debug("GL error after projectM render: 0x%x", err);
 
-    /* 4. Draw that texture to the window surface and present. */
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     blit_to_window(a);
-
-    if (!egl_window_swap(&a->window)) {
-        /* A lost surface usually means the window is gone. */
-        a->quit = true;
-    }
 
     a->frame_count++;
 }
 
-/* ------------------------------------------------------------------------ */
-/* Reshape                                                                    */
-/* ------------------------------------------------------------------------ */
-
 static void apply_reshape(app *a)
 {
-    int w = a->window.width;
-    int h = a->window.height;
+    int w, h;
+    gl_area_buffer_size(a, &w, &h);
 
     if (w <= 0 || h <= 0)
         return;
 
-    log_debug("reshape: %dx%d (fullscreen=%d)", w, h, (int)a->window.fullscreen);
-
-    /* The mesh is the warp grid, not the image size: projectM clamps it to
-     * 300 internally and its default (32x24, the classic MilkDrop value) is
-     * authentic. Arrow keys tune it live; nothing here touches it. */
-
-    /* The window size is what matters visually: projectM sets its viewport
-     * from it and blits the final image at that size into whatever
-     * framebuffer we hand it. Our blit texture must match. */
     projectm_set_window_size(a->projectm, (size_t)w, (size_t)h);
 }
 
 /* ------------------------------------------------------------------------ */
-/* Idle inhibitor                                                            */
+/* Presets                                                                   */
 /* ------------------------------------------------------------------------ */
 
-static void update_idle_inhibitor(app *a)
+static void load_current_preset(app *a)
 {
-    if (!a->config.idle_inhibit || !a->idle_manager)
+    const char *path = preset_playlist_first(&a->playlist,
+                                             (unsigned)(monotonic_seconds() * 1000.0));
+    if (!path) {
+        log_warn("no presets found; loading the built-in idle preset");
+        projectm_load_preset_file(a->projectm, "idle://idle.milk", false);
+        snprintf(a->status, sizeof(a->status), "idle");
+        update_title(a, "idle");
         return;
-
-    bool should_inhibit = audio_capture_is_streaming(&a->audio);
-
-    if (should_inhibit && !a->inhibitor) {
-        a->inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(
-            a->idle_manager, a->window.surface);
-        log_debug("idle inhibitor: created");
-    } else if (!should_inhibit && a->inhibitor) {
-        zwp_idle_inhibitor_v1_destroy(a->inhibitor);
-        a->inhibitor = NULL;
-        log_debug("idle inhibitor: destroyed");
     }
+
+    projectm_load_preset_file(a->projectm, path, false);
+    snprintf(a->status, sizeof(a->status), "%s", path);
+    log_info("preset: %s", path);
+    update_title(a, path);
 }
 
-/* ------------------------------------------------------------------------ */
-/* Main loop                                                                 */
-/* ------------------------------------------------------------------------ */
+/* Load a preset with our own crossfade (snapshot -> hard cut -> dissolve). */
+static void apply_preset_change(app *a, const char *path)
+{
+    double t0 = monotonic_seconds();
+
+    bool snapshotted = false;
+    if (a->render_width > 0 && a->render_height > 0 && p_glReadPixels && p_glTexImage2D) {
+        GLsizei w = (GLsizei)a->render_width;
+        GLsizei h = (GLsizei)a->render_height;
+        unsigned char *buf = malloc((size_t)w * (size_t)h * 4);
+        if (buf) {
+            p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
+            p_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+            p_glBindTexture(GL_TEXTURE_2D, a->snap_texture);
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
+                           GL_UNSIGNED_BYTE, buf);
+            p_glBindTexture(GL_TEXTURE_2D, 0);
+            free(buf);
+            snapshotted = true;
+        }
+    }
+
+    log_info("transition: start -> %s", path);
+    projectm_load_preset_file(a->projectm, path, false); /* hard cut */
+
+    if (snapshotted) {
+        log_info("transition: hard-cut loaded in %.2fs; dissolving over %.1fs",
+                 monotonic_seconds() - t0, XFADE_DURATION);
+        a->xfade_active = true;
+        a->xfade_start = monotonic_seconds();
+    } else {
+        log_info("transition: hard-cut loaded in %.2fs (snapshot unavailable)",
+                 monotonic_seconds() - t0);
+    }
+    snprintf(a->status, sizeof(a->status), "%s", path);
+    update_title(a, path);
+}
 
 /* ------------------------------------------------------------------------ */
 /* Control socket (testing IPC)                                              */
 /* ------------------------------------------------------------------------ */
-
-/* A tiny Unix-domain listener so presets can be changed and frames dumped
- * from a script, with no keyboard and no window focus. Wayland has no
- * X11-style synthetic-input story that works across compositors (and niri
- * exposes none), so the app talking for itself is the portable option.
- *
- * Line protocol, one command per connection:
- *   next | prev | random        smooth-change the preset
- *   state                       report current preset + render size
- *   dump [path.bmp]             write the current frame as a 24-bit BMP
- *   quit                        shut down
- */
 
 static bool dump_frame_bmp(app *a, const char *path)
 {
@@ -1352,8 +700,6 @@ static bool dump_frame_bmp(app *a, const char *path)
     p_glBindFramebuffer(GL_FRAMEBUFFER, a->blit_fbo);
     p_glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
-    /* glReadPixels hands back the bottom row first; a positive-height BMP
-     * also stores the bottom row first, so no vertical flip is needed. */
     uint32_t row = (uint32_t)(w * 3);
     uint32_t pad = (4 - (row % 4)) % 4;
     uint32_t img_sz = (row + pad) * (uint32_t)h;
@@ -1367,8 +713,8 @@ static bool dump_frame_bmp(app *a, const char *path)
     hdr[3] = (unsigned char)(file_sz >> 8);
     hdr[4] = (unsigned char)(file_sz >> 16);
     hdr[5] = (unsigned char)(file_sz >> 24);
-    hdr[10] = 54; /* pixel-data offset */
-    hdr[14] = 40; /* DIB header size */
+    hdr[10] = 54;
+    hdr[14] = 40;
     hdr[18] = (unsigned char)(w);
     hdr[19] = (unsigned char)(w >> 8);
     hdr[20] = (unsigned char)(w >> 16);
@@ -1377,8 +723,8 @@ static bool dump_frame_bmp(app *a, const char *path)
     hdr[23] = (unsigned char)(h >> 8);
     hdr[24] = (unsigned char)(h >> 16);
     hdr[25] = (unsigned char)(h >> 24);
-    hdr[26] = 1;  /* planes */
-    hdr[28] = 24; /* bits per pixel */
+    hdr[26] = 1;
+    hdr[28] = 24;
 
     FILE *f = fopen(path, "wb");
     if (!f) {
@@ -1397,9 +743,9 @@ static bool dump_frame_bmp(app *a, const char *path)
     for (uint32_t y = 0; y < h; y++) {
         const unsigned char *src = rgba + (size_t)y * w * 4;
         for (uint32_t x = 0; x < w; x++) {
-            rowbuf[x * 3 + 0] = src[x * 4 + 2]; /* B */
-            rowbuf[x * 3 + 1] = src[x * 4 + 1]; /* G */
-            rowbuf[x * 3 + 2] = src[x * 4 + 0]; /* R */
+            rowbuf[x * 3 + 0] = src[x * 4 + 2];
+            rowbuf[x * 3 + 1] = src[x * 4 + 1];
+            rowbuf[x * 3 + 2] = src[x * 4 + 0];
         }
         memset(rowbuf + row, 0, pad);
         fwrite(rowbuf, 1, row + pad, f);
@@ -1437,8 +783,6 @@ static void ctl_handle(app *a)
     if (cfd < 0)
         return;
 
-    /* Bound the read: this runs on the main thread, so a client that connects
-     * but never sends must not stall the render loop. */
     struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -1453,7 +797,11 @@ static void ctl_handle(app *a)
     log_info("ctl: received '%s'", cmd);
 
     char resp[1024];
-    if (strcmp(cmd, "next") == 0 || strcmp(cmd, "prev") == 0 || strcmp(cmd, "random") == 0) {
+    bool needs_gl = strcmp(cmd, "next") == 0 || strcmp(cmd, "prev") == 0
+                 || strcmp(cmd, "random") == 0 || strcmp(cmd, "state") == 0;
+    if (needs_gl && (!a->init_done || !a->projectm)) {
+        snprintf(resp, sizeof(resp), "err not ready");
+    } else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "prev") == 0 || strcmp(cmd, "random") == 0) {
         ctl_change(a, cmd, resp, sizeof(resp));
     } else if (strcmp(cmd, "state") == 0) {
         size_t tw = 0, th = 0;
@@ -1470,7 +818,7 @@ static void ctl_handle(app *a)
         else
             snprintf(resp, sizeof(resp), "err dump failed");
     } else if (strcmp(cmd, "quit") == 0) {
-        a->quit = true;
+        request_quit(a);
         snprintf(resp, sizeof(resp), "ok bye");
     } else {
         snprintf(resp, sizeof(resp), "err unknown command '%s'", cmd);
@@ -1490,7 +838,7 @@ static int ctl_create(app *a)
     if (!rt || !*rt)
         rt = "/tmp";
     snprintf(a->ctl_path, sizeof(a->ctl_path), "%s/milkdrop.ctl", rt);
-    unlink(a->ctl_path); /* remove a stale socket from a previous run */
+    unlink(a->ctl_path);
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -1534,188 +882,613 @@ static void ctl_destroy(app *a)
         unlink(a->ctl_path);
 }
 
-static void run(app *a)
+/* ------------------------------------------------------------------------ */
+/* GL / projectM initialisation (first render, context current)              */
+/* ------------------------------------------------------------------------ */
+
+static bool app_init_gl(app *a)
 {
     a->start_time = monotonic_seconds();
-    a->last_frame_time = a->start_time;
-    a->last_idle_frame = 0.0;
 
-    /* Wait for the compositor's initial configure before drawing anything.
-     *
-     * Two orderings matter here and getting either wrong is fatal:
-     *
-     *  - Attaching a buffer before acking the initial xdg_surface configure
-     *    is a protocol error that tears down the connection.
-     *  - A wl_surface_frame callback is only delivered once the compositor
-     *    has something to present, which needs the surface to own a buffer.
-     *    That buffer arrives from the first eglSwapBuffers.
-     *
-     * So: dispatch until configured, render one frame, commit, and only then
-     * start asking for frames. */
-    while (!a->quit && !a->window.configured) {
-        if (wl_display_dispatch(a->window.display) == -1) {
-            log_error("Wayland connection lost before first configure");
-            return;
-        }
+    if (!gl_load_app_functions()) {
+        log_error("could not load OpenGL functions");
+        return false;
     }
 
-    if (a->quit)
-        return;
+    char *gl_desc = gl_describe_context();
+    if (gl_desc) {
+        log_info("gl: %s", gl_desc);
+        free(gl_desc);
+    }
 
-    /* Pick up the size the compositor proposed. */
+    projectm_set_log_callback(projectm_log, true, NULL);
+    projectm_set_log_level(PROJECTM_LOG_LEVEL_INFO, true);
+
+    a->projectm = projectm_create_with_opengl_load_proc(gl_resolver_load_proc, NULL);
+    if (!a->projectm) {
+        log_error("projectm_create failed; is the GL context at least GLES 3.0?");
+        return false;
+    }
+
+    int pm_major = 0, pm_minor = 0, pm_patch = 0;
+    projectm_get_version_components(&pm_major, &pm_minor, &pm_patch);
+    log_info("projectM %d.%d.%d", pm_major, pm_minor, pm_patch);
+
+    load_current_preset(a);
+
+    if (a->config.mesh_size > 0)
+        projectm_set_mesh_size(a->projectm, (size_t)a->config.mesh_size,
+                               (size_t)a->config.mesh_size);
+
+    if (a->config.texture_dirs.count > 0) {
+        const char **paths = calloc(a->config.texture_dirs.count, sizeof(*paths));
+        char **owned = calloc(a->config.texture_dirs.count, sizeof(*owned));
+        size_t n = 0;
+        if (paths && owned) {
+            for (size_t i = 0; i < a->config.texture_dirs.count; i++) {
+                char *exp = expand_tilde(a->config.texture_dirs.items[i]);
+                if (exp && is_directory(exp)) {
+                    paths[n] = exp;
+                    owned[n] = exp;
+                    n++;
+                } else {
+                    free(exp);
+                }
+            }
+        }
+        if (n > 0) {
+            projectm_set_texture_search_paths(a->projectm, paths, n);
+            log_info("textures: %zu search path%s", n, n == 1 ? "" : "s");
+        }
+        for (size_t i = 0; i < n; i++)
+            free(owned[i]);
+        free(paths);
+        free(owned);
+    }
+
+    projectm_set_beat_sensitivity(a->projectm, a->config.beat_sensitivity);
+
+    if (a->config.preset_duration > 0.0)
+        projectm_set_preset_duration(a->projectm, a->config.preset_duration);
+
     apply_reshape(a);
 
-    /* First frame: creates the EGL surface buffer and swaps it. */
-    render_frame(a);
-
-    /* Request the next frame *before* committing. wl_surface.frame delivers
-     * its callback when the compositor is ready for the next buffer, which is
-     * tied to the commit that follows; registering it afterwards leaves the
-     * first dispatch waiting on an event that was never requested. */
-    a->frame_callback = wl_surface_frame(a->window.surface);
-    wl_callback_add_listener(a->frame_callback, &frame_listener, a);
-    egl_window_commit(&a->window);
-
-    while (!a->quit) {
-        /* Wait for Wayland events, with a timeout while throttled.
-         *
-         * Plain wl_display_dispatch would deadlock the slow path: it blocks
-         * until an event arrives, the only event source is the frame
-         * callback, and the callback only comes after a commit we refuse to
-         * make until the idle interval elapses. So poll the display fd with
-         * a deadline instead. */
-        double now = monotonic_seconds();
-        double silence = audio_capture_silence_seconds(&a->audio);
-        bool slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
-
-        int timeout_ms = -1;
-        if (slow) {
-            double interval = 1.0 / (double)IDLE_FPS;
-            double due = a->last_idle_frame + interval - now;
-            timeout_ms = due <= 0 ? 0 : (int)(due * 1000.0);
-            if (timeout_ms > 100) /* coalesce: do not spin on tiny sleeps */
-                timeout_ms = 100;
-        }
-
-        int fd = wl_display_get_fd(a->window.display);
-        while (wl_display_prepare_read(a->window.display) != 0) {
-            wl_display_dispatch_pending(a->window.display);
-        }
-        wl_display_flush(a->window.display);
-
-        struct pollfd pfds[2];
-        int npfds = 0;
-        pfds[npfds++] = (struct pollfd){ .fd = fd, .events = POLLIN, .revents = 0 };
-        if (a->ctl_fd >= 0)
-            pfds[npfds++] = (struct pollfd){ .fd = a->ctl_fd, .events = POLLIN, .revents = 0 };
-        int pres = poll(pfds, (nfds_t)npfds, timeout_ms);
-
-        /* Control socket first: a command may change the preset or dump the
-         * current frame, both of which should land before this iteration's
-         * render decision. */
-        if (a->ctl_fd >= 0 && pres > 0 && (pfds[1].revents & POLLIN))
-            ctl_handle(a);
-
-        if (pres > 0 && (pfds[0].revents & POLLIN)) {
-            wl_display_read_events(a->window.display);
-            wl_display_dispatch_pending(a->window.display);
-        } else {
-            wl_display_cancel_read(a->window.display);
-            if (pres < 0 && errno != EINTR) {
-                log_error("Wayland connection lost (poll error)");
-                break;
-            }
-        }
-
-        /* Apply a compositor-proposed resize (window drag, fullscreen
-         * toggle) before rendering. */
-        if (egl_window_take_pending_size(&a->window))
-            apply_reshape(a);
-
-        /* Decide whether to render this iteration.
-         *
-         * While there is no audible signal (never played, or silent for
-         * IDLE_TIMEOUT_SECONDS) we pace by the clock at IDLE_FPS. The frame
-         * callback must not override that, or the compositor's rate would
-         * win and we would render at full rate no matter what the audio is
-         * doing. */
-        now = monotonic_seconds();
-        silence = audio_capture_silence_seconds(&a->audio);
-        slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
-
-        bool render_now = false;
-
-        if (slow) {
-            double interval = 1.0 / (double)IDLE_FPS;
-            if (now - a->last_idle_frame >= interval) {
-                a->last_idle_frame = now;
-                render_now = true;
-                /* A pending frame callback is stale at this pace; drop the
-                 * flag so the next render re-arms cleanly. */
-                a->frame_ready = false;
-            }
-        } else if (a->frame_ready) {
-            a->frame_ready = false;
-            render_now = true;
-        }
-
-        if (render_now) {
-            render_frame(a);
-            update_idle_inhibitor(a);
-
-            /* Re-arm the frame callback for the next compositor-driven
-             * frame. */
-            if (!a->frame_callback) {
-                a->frame_callback = wl_surface_frame(a->window.surface);
-                wl_callback_add_listener(a->frame_callback, &frame_listener, a);
-            }
-            egl_window_commit(&a->window);
-        } else {
-            /* Nothing to do and no frame due: sleep briefly rather than
-             * burning a core. Wayland events still arrive on the next
-             * dispatch, so input latency is unaffected in practice. */
-            sleep_ms(2);
-        }
+    if (!setup_blit(a)) {
+        log_error("blit setup failed");
+        return false;
     }
+
+    log_info("transition: soft_cut=%.2fs hard_cut_enabled=%d",
+             projectm_get_soft_cut_duration(a->projectm),
+             (int)projectm_get_hard_cut_enabled(a->projectm));
+
+    return true;
 }
 
 /* ------------------------------------------------------------------------ */
-/* Cleanup                                                                   */
+/* GTK callbacks                                                             */
 /* ------------------------------------------------------------------------ */
 
-static void app_destroy(app *a)
+static gboolean on_render(GtkGLArea *area, GdkGLContext *context, gpointer user_data)
 {
-    ctl_destroy(a);
-    audio_capture_stop(&a->audio);
+    (void)context;
+    (void)area;
+    app *a = user_data;
 
-    if (a->inhibitor) {
-        zwp_idle_inhibitor_v1_destroy(a->inhibitor);
-        a->inhibitor = NULL;
+    if (!a->init_done) {
+        if (!app_init_gl(a)) {
+            log_error("GL initialisation failed; quitting");
+            request_quit(a);
+            return FALSE;
+        }
+        a->init_done = true;
     }
 
-    if (a->projectm) {
-        projectm_destroy(a->projectm);
-        a->projectm = NULL;
+    /* Keep projectM's window size in sync with the GL area so resizes are
+     * picked up without a separate resize handler. */
+    size_t pw = 0, ph = 0;
+    projectm_get_window_size(a->projectm, &pw, &ph);
+    int w, h;
+    gl_area_buffer_size(a, &w, &h);
+    if (w > 0 && h > 0 && ((size_t)w != pw || (size_t)h != ph))
+        projectm_set_window_size(a->projectm, (size_t)w, (size_t)h);
+
+    render_frame(a);
+    return TRUE;
+}
+
+static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+                               guint keycode, GdkModifierType state,
+                               gpointer user_data)
+{
+    (void)controller;
+    (void)keycode;
+    (void)state;
+    app *a = user_data;
+
+    touch_header(a);
+
+    switch (keyval) {
+    case GDK_KEY_q:
+    case GDK_KEY_Escape:
+        request_quit(a);
+        return TRUE;
+    case GDK_KEY_f:
+        if (gtk_window_is_fullscreen(GTK_WINDOW(a->window)))
+            gtk_window_unfullscreen(GTK_WINDOW(a->window));
+        else
+            gtk_window_fullscreen(GTK_WINDOW(a->window));
+        return TRUE;
+    case GDK_KEY_n: {
+        const char *path = preset_playlist_next(&a->playlist);
+        if (path)
+            apply_preset_change(a, path);
+        else
+            log_warn("no presets loaded");
+        return TRUE;
+    }
+    case GDK_KEY_p: {
+        const char *path = preset_playlist_prev(&a->playlist);
+        if (path)
+            apply_preset_change(a, path);
+        return TRUE;
+    }
+    case GDK_KEY_r: {
+        unsigned seed = (unsigned)(monotonic_seconds() * 1000.0) ^ (unsigned)getpid();
+        const char *path = preset_playlist_random(&a->playlist, seed);
+        if (path)
+            apply_preset_change(a, path);
+        return TRUE;
+    }
+    case GDK_KEY_Up: {
+        float s = projectm_get_beat_sensitivity(a->projectm) + 0.1f;
+        if (s > 4.0f)
+            s = 4.0f;
+        projectm_set_beat_sensitivity(a->projectm, s);
+        log_info("beat sensitivity: %.2f", s);
+        return TRUE;
+    }
+    case GDK_KEY_Down: {
+        float s = projectm_get_beat_sensitivity(a->projectm) - 0.1f;
+        if (s < 0.1f)
+            s = 0.1f;
+        projectm_set_beat_sensitivity(a->projectm, s);
+        log_info("beat sensitivity: %.2f", s);
+        return TRUE;
+    }
+    case GDK_KEY_Left: {
+        size_t w = 0, h = 0;
+        projectm_get_mesh_size(a->projectm, &w, &h);
+        if (w > 16) {
+            projectm_set_mesh_size(a->projectm, w - 16, h);
+            a->user_mesh_adjusted = true;
+        }
+        log_info("mesh size: %zux%zu", w - 16, h);
+        return TRUE;
+    }
+    case GDK_KEY_Right: {
+        size_t w = 0, h = 0;
+        projectm_get_mesh_size(a->projectm, &w, &h);
+        if (w < 512) {
+            projectm_set_mesh_size(a->projectm, w + 16, h);
+            a->user_mesh_adjusted = true;
+        }
+        log_info("mesh size: %zux%zu", w + 16, h);
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+/* Pointer over the render area: show the header bar and reset the idle
+ * timer. Leaving it only flags a pending hide; the tick decides, so moving
+ * onto the header bar does not flicker it away. */
+static void on_area_enter(GtkEventControllerMotion *c, gdouble x, gdouble y,
+                          gpointer user_data)
+{
+    (void)c; (void)x; (void)y;
+    app *a = user_data;
+    a->want_hide = false;
+    touch_header(a);
+}
+
+static void on_area_motion(GtkEventControllerMotion *c, gdouble x, gdouble y,
+                           gpointer user_data)
+{
+    (void)c; (void)x; (void)y;
+    touch_header((app *)user_data);
+}
+
+static void on_area_leave(GtkEventControllerMotion *c, gpointer user_data)
+{
+    (void)c;
+    ((app *)user_data)->want_hide = true;
+}
+
+static void on_header_enter(GtkEventControllerMotion *c, gdouble x, gdouble y,
+                            gpointer user_data)
+{
+    (void)c; (void)x; (void)y;
+    app *a = user_data;
+    a->pointer_over_header = true;
+    a->want_hide = false;
+    touch_header(a);
+}
+
+static void on_header_leave(GtkEventControllerMotion *c, gpointer user_data)
+{
+    (void)c;
+    ((app *)user_data)->pointer_over_header = false;
+}
+
+/* Render pacing + header auto-hide + control socket, all frame-synced by a
+ * timeout at the monitor refresh interval. */
+static gboolean on_tick(gpointer user_data)
+{
+    app *a = user_data;
+
+    if (a->quit) {
+        if (a->window)
+            gtk_window_close(GTK_WINDOW(a->window));
+        return G_SOURCE_REMOVE;
     }
 
-    free_blit(a);
-    egl_window_destroy(&a->window);
-    preset_playlist_free(&a->playlist);
-    str_list_free(&a->config.preset_dirs);
-    str_list_free(&a->config.texture_dirs);
+    if (a->ctl_fd >= 0) {
+        struct pollfd pfd = { .fd = a->ctl_fd, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+            ctl_handle(a);
+    }
 
-    if (a->fractional_scale)
-        wp_fractional_scale_v1_destroy(a->fractional_scale);
-    if (a->fractional_manager)
-        wp_fractional_scale_manager_v1_destroy(a->fractional_manager);
-    if (a->idle_manager)
-        zwp_idle_inhibit_manager_v1_destroy(a->idle_manager);
+    double now = monotonic_seconds();
 
-    xkb_state_unref(a->xkb_state);
-    xkb_keymap_unref(a->xkb_keymap);
-    xkb_context_unref(a->xkb_context);
+    /* Never auto-hide while the pointer is resting on the header bar; then
+     * hide on the idle timer or once the pointer has left the render area. */
+    if (a->autohide && a->header_visible && !a->pointer_over_header) {
+        if (now - a->last_interaction >= HEADER_HIDE_DELAY || a->want_hide)
+            set_header_visible(a, false);
+    }
 
-    g_app = NULL;
+    if (a->init_done && a->glarea) {
+        double silence = audio_capture_silence_seconds(&a->audio);
+        bool slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
+        if (!slow) {
+            gtk_gl_area_queue_render(GTK_GL_AREA(a->glarea));
+        } else {
+            double interval = 1.0 / (double)IDLE_FPS;
+            if (now - a->last_idle_frame >= interval) {
+                a->last_idle_frame = now;
+                gtk_gl_area_queue_render(GTK_GL_AREA(a->glarea));
+            }
+        }
+    }
+
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean on_close_request(GtkWindow *window, gpointer user_data)
+{
+    (void)window;
+    app *a = user_data;
+    if (a->tick_source) {
+        g_source_remove(a->tick_source);
+        a->tick_source = 0;
+    }
+    return FALSE; /* let the window close */
+}
+
+static void on_destroy(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+    GApplication *application = g_application_get_default();
+    if (application)
+        g_application_quit(application);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Actions and dialogs                                                       */
+/* ------------------------------------------------------------------------ */
+
+static void on_autohide_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->autohide = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    if (!a->autohide)
+        set_header_visible(a, true);
+    else
+        a->last_interaction = monotonic_seconds();
+}
+
+static void show_preferences(app *a)
+{
+    AdwPreferencesDialog *dlg = ADW_PREFERENCES_DIALOG(adw_preferences_dialog_new());
+
+    GtkWidget *page = adw_preferences_page_new();
+    adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page), "General");
+
+    GtkWidget *group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Interface");
+
+    GtkWidget *row = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Auto-hide header bar");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+                                "Fade the header bar out when idle");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(row), a->autohide);
+    g_signal_connect(row, "notify::active", G_CALLBACK(on_autohide_toggled), a);
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                             ADW_PREFERENCES_GROUP(group));
+    adw_preferences_dialog_add(dlg, ADW_PREFERENCES_PAGE(page));
+
+    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
+}
+
+static void add_shortcut(GtkWidget *group, const char *desc, const char *keys)
+{
+    GtkWidget *row = adw_action_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), desc);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), keys);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+}
+
+static void show_shortcuts(app *a)
+{
+    AdwPreferencesDialog *dlg = ADW_PREFERENCES_DIALOG(adw_preferences_dialog_new());
+
+    GtkWidget *page = adw_preferences_page_new();
+    adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page), "Keyboard");
+
+    GtkWidget *group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Shortcuts");
+
+    add_shortcut(group, "Next preset", "n");
+    add_shortcut(group, "Previous preset", "p");
+    add_shortcut(group, "Random preset", "r");
+    add_shortcut(group, "Toggle fullscreen", "f");
+    add_shortcut(group, "Beat sensitivity", "\u2191 / \u2193");
+    add_shortcut(group, "Mesh (warp grid) size", "\u2190 / \u2192");
+    add_shortcut(group, "Quit", "q / Esc");
+
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                             ADW_PREFERENCES_GROUP(group));
+    adw_preferences_dialog_add(dlg, ADW_PREFERENCES_PAGE(page));
+
+    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
+}
+
+static void show_about(app *a)
+{
+    AdwAboutDialog *dlg = ADW_ABOUT_DIALOG(adw_about_dialog_new());
+    adw_about_dialog_set_application_name(dlg, APP_NAME);
+    adw_about_dialog_set_version(dlg, "0.1.0");
+    adw_about_dialog_set_developer_name(dlg, "bennyp");
+    adw_about_dialog_set_comments(dlg,
+        "A standalone MilkDrop-compatible music visualizer for Wayland, "
+        "powered by projectM.");
+    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
+}
+
+static void on_action_preferences(GSimpleAction *action, GVariant *param,
+                                  gpointer user_data)
+{
+    (void)action; (void)param; (void)user_data;
+    if (g_app)
+        show_preferences(g_app);
+}
+
+static void on_action_shortcuts(GSimpleAction *action, GVariant *param,
+                                gpointer user_data)
+{
+    (void)action; (void)param; (void)user_data;
+    if (g_app)
+        show_shortcuts(g_app);
+}
+
+static void on_action_about(GSimpleAction *action, GVariant *param,
+                            gpointer user_data)
+{
+    (void)action; (void)param; (void)user_data;
+    if (g_app)
+        show_about(g_app);
+}
+
+static void on_action_quit(GSimpleAction *action, GVariant *param,
+                           gpointer user_data)
+{
+    (void)action; (void)param; (void)user_data;
+    if (g_app && g_app->window)
+        gtk_window_close(GTK_WINDOW(g_app->window));
+}
+
+static const GActionEntry win_actions[] = {
+    { .name = "preferences", .activate = on_action_preferences },
+    { .name = "shortcuts", .activate = on_action_shortcuts },
+    { .name = "about", .activate = on_action_about },
+    { .name = "quit", .activate = on_action_quit },
+};
+
+/* ------------------------------------------------------------------------ */
+/* Window construction                                                       */
+/* ------------------------------------------------------------------------ */
+
+static void load_css(app *a)
+{
+    GtkCssProvider *css = gtk_css_provider_new();
+    static const char css_text[] =
+        ".main-window { background-color: transparent; }\n"
+        ".main-window .milkdrop-header { background-color: transparent; background-image: none; box-shadow: none; }\n";
+
+    gtk_css_provider_load_from_string(css, css_text);
+
+    GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(a->window));
+    if (!display)
+        display = gdk_display_get_default();
+    if (display)
+        gtk_style_context_add_provider_for_display(display,
+                                                   GTK_STYLE_PROVIDER(css),
+                                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+}
+
+static GtkWidget *build_menu_button(app *a)
+{
+    GMenu *menu = g_menu_new();
+    g_menu_append(menu, "Preferences", "win.preferences");
+    g_menu_append(menu, "Keyboard Shortcuts", "win.shortcuts");
+    g_menu_append(menu, "About " APP_NAME, "win.about");
+    g_menu_append(menu, "Quit", "win.quit");
+
+    GtkWidget *button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "open-menu-symbolic");
+    gtk_widget_set_tooltip_text(button, "Main Menu");
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), G_MENU_MODEL(menu));
+    gtk_widget_add_css_class(button, "flat");
+
+    g_object_unref(menu);
+    (void)a;
+    return button;
+}
+
+static void build_ui(app *a)
+{
+    a->window = ADW_APPLICATION_WINDOW(adw_application_window_new(GTK_APPLICATION(a->gtk_app)));
+    gtk_window_set_title(GTK_WINDOW(a->window), APP_NAME);
+    gtk_window_set_default_size(GTK_WINDOW(a->window), 1280, 720);
+    gtk_window_set_decorated(GTK_WINDOW(a->window), FALSE);
+    gtk_widget_add_css_class(GTK_WIDGET(a->window), "main-window");
+
+    /* The GL area fills the window; the header bar floats over it. */
+    a->glarea = gtk_gl_area_new();
+    gtk_gl_area_set_allowed_apis(GTK_GL_AREA(a->glarea), GDK_GL_API_GLES);
+    gtk_gl_area_set_required_version(GTK_GL_AREA(a->glarea), 3, 2);
+    gtk_gl_area_set_auto_render(GTK_GL_AREA(a->glarea), FALSE);
+    g_signal_connect(a->glarea, "render", G_CALLBACK(on_render), a);
+
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), a->glarea);
+
+    /* Header bar in a revealer so it can fade out. */
+    a->revealer = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(a->revealer),
+                                     GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(a->revealer),
+                                         HEADER_REVEAL_MS);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(a->revealer), TRUE);
+
+    a->headerbar = adw_header_bar_new();
+    gtk_widget_add_css_class(a->headerbar, "milkdrop-header");
+    adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(a->headerbar), FALSE);
+    adw_header_bar_set_show_end_title_buttons(ADW_HEADER_BAR(a->headerbar), FALSE);
+
+    a->title_label = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(a->title_label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(a->title_label, GTK_ALIGN_CENTER);
+    adw_header_bar_set_title_widget(ADW_HEADER_BAR(a->headerbar), a->title_label);
+
+    adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
+
+    GtkWidget *close_button = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_set_tooltip_text(close_button, "Close");
+    gtk_widget_add_css_class(close_button, "flat");
+    g_signal_connect_swapped(close_button, "clicked",
+                             G_CALLBACK(gtk_window_close), a->window);
+    adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), close_button);
+
+    gtk_revealer_set_child(GTK_REVEALER(a->revealer), a->headerbar);
+
+    gtk_widget_set_valign(a->revealer, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(a->revealer, TRUE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), a->revealer);
+
+    adw_application_window_set_content(a->window, overlay);
+
+    /* Window actions referenced by the menu ("win.*"). */
+    g_action_map_add_action_entries(G_ACTION_MAP(a->window), win_actions,
+                                    G_N_ELEMENTS(win_actions), a);
+
+    /* Keyboard. */
+    GtkEventController *key = gtk_event_controller_key_new();
+    g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), a);
+    gtk_widget_add_controller(GTK_WIDGET(a->window), key);
+
+    /* Pointer over the render area. */
+    GtkEventController *area_motion = gtk_event_controller_motion_new();
+    g_signal_connect(area_motion, "enter", G_CALLBACK(on_area_enter), a);
+    g_signal_connect(area_motion, "motion", G_CALLBACK(on_area_motion), a);
+    g_signal_connect(area_motion, "leave", G_CALLBACK(on_area_leave), a);
+    gtk_widget_add_controller(a->glarea, area_motion);
+
+    /* Pointer over the header bar (keeps it from hiding out from under the
+     * cursor). */
+    GtkEventController *header_motion = gtk_event_controller_motion_new();
+    g_signal_connect(header_motion, "enter", G_CALLBACK(on_header_enter), a);
+    g_signal_connect(header_motion, "leave", G_CALLBACK(on_header_leave), a);
+    gtk_widget_add_controller(a->revealer, header_motion);
+
+    /* Lifecycle. */
+    g_signal_connect(a->window, "close-request", G_CALLBACK(on_close_request), a);
+    g_signal_connect(a->window, "destroy", G_CALLBACK(on_destroy), a);
+
+    load_css(a);
+
+    if (a->config.fullscreen)
+        gtk_window_fullscreen(GTK_WINDOW(a->window));
+}
+
+static void on_activate(GApplication *application, gpointer user_data)
+{
+    (void)user_data;
+    app *a = g_app;
+    a->gtk_app = ADW_APPLICATION(application);
+
+    build_ui(a);
+
+    a->autohide = a->config.autohide;
+    a->header_visible = true;
+    a->last_interaction = monotonic_seconds();
+
+    a->xfade_test = getenv("MILKDROP_XFADE_TEST") != NULL;
+    if (a->xfade_test)
+        log_info("xfade-test mode: auto preset change + brightness sampling");
+
+    a->sample = getenv("MILKDROP_SAMPLE") != NULL;
+    if (a->sample)
+        log_info("sample mode: logging frame brightness every 0.5s");
+
+    /* Audio. */
+    if (!audio_capture_start(&a->audio,
+                             a->config.sink_override[0] ? a->config.sink_override : NULL)) {
+        log_warn("audio capture unavailable; running without input");
+    }
+
+    /* Control socket. */
+    a->ctl_fd = ctl_create(a);
+
+    /* Render pacing at the monitor refresh rate. */
+    guint frame_interval_ms = 16;
+    GdkDisplay *display = gdk_display_get_default();
+    if (display) {
+        GListModel *monitors = gdk_display_get_monitors(display);
+        if (monitors && g_list_model_get_n_items(monitors) > 0) {
+            GdkMonitor *mon = g_list_model_get_item(monitors, 0);
+            if (mon) {
+                int hz = gdk_monitor_get_refresh_rate(mon);
+                if (hz > 0)
+                    frame_interval_ms = (guint)(1000 / hz);
+                g_object_unref(mon);
+            }
+        }
+    }
+    if (frame_interval_ms < 4)
+        frame_interval_ms = 4;
+    a->tick_source = g_timeout_add(frame_interval_ms, on_tick, a);
+
+    log_info("running. press q to quit");
+
+    gtk_window_present(GTK_WINDOW(a->window));
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1780,6 +1553,7 @@ int main(int argc, char **argv)
     app *a = &local_app;
     memset(a, 0, sizeof(*a));
     g_app = a;
+    a->ctl_fd = -1;
 
     /* PipeWire must be initialized before any of its API is used. */
     pw_init(&argc, &argv);
@@ -1824,183 +1598,36 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    /* Wayland. */
-    struct wl_display *display = wl_display_connect(NULL);
-    if (!display) {
-        log_error("cannot connect to a Wayland compositor (is WAYLAND_DISPLAY set?)");
-        return 1;
-    }
-
-    struct wl_registry *registry = wl_display_get_registry(display);
-
-    registry_state rs;
-    memset(&rs, 0, sizeof(rs));
-    wl_registry_add_listener(registry, &registry_listener, &rs);
-
-    /* Two round trips: the first enumerates globals, the second is needed
-     * for the compositor to finish sending them. */
-    wl_display_roundtrip(display);
-    wl_display_roundtrip(display);
-
-    if (!rs.protocols.compositor || !rs.protocols.wm_base) {
-        log_error("compositor does not provide a wl_compositor or xdg_wm_base");
-        wl_registry_destroy(registry);
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    log_info("wayland: compositor bound, viewporter=%s fractional-scale=%s idle-inhibit=%s",
-             rs.protocols.viewporter ? "yes" : "no",
-             rs.fractional ? "yes" : "no",
-             rs.idle_manager ? "yes" : "no");
-
-    a->idle_manager = rs.idle_manager;
-    a->fractional_manager = rs.fractional;
-
-    /* Window + EGL. */
-    if (!egl_window_init(&a->window, display, &rs.protocols, 1280, 720)) {
-        log_error("window initialization failed");
-        wl_registry_destroy(registry);
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    /* Fractional scaling: ask for preferred-scale events on our surface.
-     * Without this a scaled output (e.g. 150%) shows a cropped corner,
-     * because the compositor maps buffer pixels 1:1. */
-    if (a->fractional_manager) {
-        a->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
-            a->fractional_manager, a->window.surface);
-        if (a->fractional_scale)
-            wp_fractional_scale_v1_add_listener(a->fractional_scale,
-                                                &fractional_scale_listener, a);
-    }
-
-    if (a->config.fullscreen)
-        egl_window_set_fullscreen(&a->window, true);
-
-    /* GL. projectM resolves its own symbols through our loader, so the
-     * context must be current before we create it. */
-    if (!egl_window_make_current(&a->window)) {
-        log_error("no current GL context");
-        egl_window_destroy(&a->window);
-        wl_registry_destroy(registry);
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    if (!gl_load_app_functions()) {
-        log_error("could not load OpenGL functions");
-        egl_window_destroy(&a->window);
-        wl_registry_destroy(registry);
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    char *gl_desc = gl_describe_context();
-    if (gl_desc) {
-        log_info("gl: %s", gl_desc);
-        free(gl_desc);
-    }
-
-    /* projectM. The resolver is initialized on the first create call and
-     * shared by all instances, so this must happen after the context is
-     * current. Route its logging into ours first: a silent failure here is
-     * otherwise impossible to diagnose. */
-    projectm_set_log_callback(projectm_log, true, NULL);
-    projectm_set_log_level(PROJECTM_LOG_LEVEL_INFO, true);
-
-    a->projectm = projectm_create_with_opengl_load_proc(gl_resolver_load_proc, NULL);
-    if (!a->projectm) {
-        log_error("projectm_create failed; is the GL context at least 3.3 / GLES 3.0?");
-        egl_window_destroy(&a->window);
-        wl_registry_destroy(registry);
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    int pm_major = 0, pm_minor = 0, pm_patch = 0;
-    projectm_get_version_components(&pm_major, &pm_minor, &pm_patch);
-    log_info("projectM %d.%d.%d", pm_major, pm_minor, pm_patch);
-
-    /* Presets. */
+    /* Presets are scanned here (no GL needed); projectM and the first frame
+     * come up on the GL area's first render. */
     preset_playlist_scan(&a->playlist, &a->config.preset_dirs);
-    load_current_preset(a);
 
-    if (a->config.mesh_size > 0)
-        projectm_set_mesh_size(a->projectm, (size_t)a->config.mesh_size,
-                               (size_t)a->config.mesh_size);
+    AdwApplication *gtk_app = adw_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
+    a->gtk_app = gtk_app;
+    g_signal_connect(gtk_app, "activate", G_CALLBACK(on_activate), NULL);
 
-    /* Preset textures: many presets reference shared texture files. Hand
-     * projectM the configured search paths (expanded, existing only). */
-    if (a->config.texture_dirs.count > 0) {
-        const char **paths = calloc(a->config.texture_dirs.count, sizeof(*paths));
-        char **owned = calloc(a->config.texture_dirs.count, sizeof(*owned));
-        size_t n = 0;
-        if (paths && owned) {
-            for (size_t i = 0; i < a->config.texture_dirs.count; i++) {
-                char *exp = expand_tilde(a->config.texture_dirs.items[i]);
-                if (exp && is_directory(exp)) {
-                    paths[n] = exp;
-                    owned[n] = exp;
-                    n++;
-                } else {
-                    free(exp);
-                }
-            }
-        }
-        if (n > 0) {
-            projectm_set_texture_search_paths(a->projectm, paths, n);
-            log_info("textures: %zu search path%s", n, n == 1 ? "" : "s");
-        }
-        for (size_t i = 0; i < n; i++)
-            free(owned[i]);
-        free(paths);
-        free(owned);
+    /* Run with only argv[0]: our own options were parsed above, and handing
+     * them to GApplication would make it reject the unknown flags. */
+    char *run_argv[1] = { argv[0] };
+    int status = g_application_run(G_APPLICATION(gtk_app), 1, run_argv);
+
+    /* Teardown. GL objects are intentionally not freed here: the GL context
+     * is gone by now and the process is exiting, so the driver reclaims
+     * them. Audio and the control socket are ours to clean up. */
+    if (a->tick_source) {
+        g_source_remove(a->tick_source);
+        a->tick_source = 0;
     }
+    ctl_destroy(a);
+    audio_capture_stop(&a->audio);
 
-    projectm_set_beat_sensitivity(a->projectm, a->config.beat_sensitivity);
+    preset_playlist_free(&a->playlist);
+    str_list_free(&a->config.preset_dirs);
+    str_list_free(&a->config.texture_dirs);
 
-    if (a->config.preset_duration > 0.0)
-        projectm_set_preset_duration(a->projectm, a->config.preset_duration);
-
-    /* Audio. */
-    if (!audio_capture_start(&a->audio,
-                             a->config.sink_override[0] ? a->config.sink_override : NULL)) {
-        log_warn("audio capture unavailable; running without input");
-    }
-
-    /* Input. The seat listener is attached at bind time in the registry
-     * handler: wl_seat pushes capabilities immediately after the client
-     * binds it, and there is no request to fetch them after the fact, so a
-     * listener attached later misses the event entirely and no keyboard is
-     * ever created. */
-    apply_reshape(a);
-    setup_blit(a);
-
-    log_info("transition: soft_cut=%.2fs hard_cut_enabled=%d",
-             projectm_get_soft_cut_duration(a->projectm),
-             (int)projectm_get_hard_cut_enabled(a->projectm));
-
-    a->xfade_test = getenv("MILKDROP_XFADE_TEST") != NULL;
-    if (a->xfade_test)
-        log_info("xfade-test mode: auto preset change + centre-pixel sampling");
-
-    a->sample = getenv("MILKDROP_SAMPLE") != NULL;
-    if (a->sample)
-        log_info("sample mode: logging frame brightness every 0.5s");
-
-    a->ctl_fd = ctl_create(a);
-
-    log_info("running. press q to quit");
-
-    run(a);
-
-    app_destroy(a);
-
-    wl_registry_destroy(registry);
-    wl_display_disconnect(display);
+    g_object_unref(gtk_app);
     pw_deinit();
 
-    return 0;
+    g_app = NULL;
+    return status;
 }
