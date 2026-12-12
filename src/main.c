@@ -117,6 +117,10 @@ typedef struct {
     /* Continuous brightness sampling (MILKDROP_SAMPLE=1). */
     bool sample;
     double last_sample_t;
+
+    /* The framebuffer object GtkGLArea renders into (not the default fb 0,
+     * which is UNDEFINED in the GLArea path). */
+    GLuint glarea_fbo;
 } app;
 
 static app *g_app = NULL;
@@ -606,7 +610,9 @@ static void render_frame(app *a)
     if (err != GL_NO_ERROR)
         log_debug("GL error after projectM render: 0x%x", err);
 
-    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    /* Blit into the GL area's framebuffer object; the default fb 0 is
+     * undefined in the GtkGLArea path. */
+    p_glBindFramebuffer(GL_FRAMEBUFFER, a->glarea_fbo);
     blit_to_window(a);
 
     a->frame_count++;
@@ -901,6 +907,15 @@ static bool app_init_gl(app *a)
         free(gl_desc);
     }
 
+    /* GtkGLArea renders to a framebuffer object, not the default fb 0 (which
+     * is UNDEFINED in this path). Capture the bound target now, before
+     * setup_blit rebinds, so the blit can draw into it. */
+    if (p_glGetIntegerv) {
+        GLint f = 0;
+        p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &f);
+        a->glarea_fbo = (GLuint)f;
+    }
+
     projectm_set_log_callback(projectm_log, true, NULL);
     projectm_set_log_level(PROJECTM_LOG_LEVEL_INFO, true);
 
@@ -974,6 +989,14 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *context, gpointer user_
     (void)context;
     (void)area;
     app *a = user_data;
+
+    /* Re-capture the GL area's render target each frame; it is not fb 0.
+     * No-op on the first frame (loader not up yet); app_init_gl captures it. */
+    if (p_glGetIntegerv) {
+        GLint f = 0;
+        p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &f);
+        a->glarea_fbo = (GLuint)f;
+    }
 
     if (!a->init_done) {
         if (!app_init_gl(a)) {
@@ -1153,12 +1176,12 @@ static gboolean on_tick(gpointer user_data)
         double silence = audio_capture_silence_seconds(&a->audio);
         bool slow = silence < 0.0 || silence > IDLE_TIMEOUT_SECONDS;
         if (!slow) {
-            gtk_gl_area_queue_render(GTK_GL_AREA(a->glarea));
+            gtk_widget_queue_draw(a->glarea);
         } else {
             double interval = 1.0 / (double)IDLE_FPS;
             if (now - a->last_idle_frame >= interval) {
                 a->last_idle_frame = now;
-                gtk_gl_area_queue_render(GTK_GL_AREA(a->glarea));
+                gtk_widget_queue_draw(a->glarea);
             }
         }
     }
@@ -1364,7 +1387,7 @@ static void build_ui(app *a)
     a->glarea = gtk_gl_area_new();
     gtk_gl_area_set_allowed_apis(GTK_GL_AREA(a->glarea), GDK_GL_API_GLES);
     gtk_gl_area_set_required_version(GTK_GL_AREA(a->glarea), 3, 2);
-    gtk_gl_area_set_auto_render(GTK_GL_AREA(a->glarea), FALSE);
+    gtk_gl_area_set_auto_render(GTK_GL_AREA(a->glarea), TRUE);
     g_signal_connect(a->glarea, "render", G_CALLBACK(on_render), a);
 
     GtkWidget *overlay = gtk_overlay_new();
@@ -1381,7 +1404,7 @@ static void build_ui(app *a)
     a->headerbar = adw_header_bar_new();
     gtk_widget_add_css_class(a->headerbar, "milkdrop-header");
     adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(a->headerbar), FALSE);
-    adw_header_bar_set_show_end_title_buttons(ADW_HEADER_BAR(a->headerbar), FALSE);
+    adw_header_bar_set_show_end_title_buttons(ADW_HEADER_BAR(a->headerbar), TRUE);
 
     a->title_label = gtk_label_new("");
     gtk_label_set_ellipsize(GTK_LABEL(a->title_label), PANGO_ELLIPSIZE_END);
@@ -1389,13 +1412,6 @@ static void build_ui(app *a)
     adw_header_bar_set_title_widget(ADW_HEADER_BAR(a->headerbar), a->title_label);
 
     adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
-
-    GtkWidget *close_button = gtk_button_new_from_icon_name("window-close-symbolic");
-    gtk_widget_set_tooltip_text(close_button, "Close");
-    gtk_widget_add_css_class(close_button, "flat");
-    g_signal_connect_swapped(close_button, "clicked",
-                             G_CALLBACK(gtk_window_close), a->window);
-    adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), close_button);
 
     gtk_revealer_set_child(GTK_REVEALER(a->revealer), a->headerbar);
 
