@@ -1287,6 +1287,11 @@ static bool app_init_gl(app *a)
     a->projectm = projectm_create_with_opengl_load_proc(gl_resolver_load_proc, NULL);
     if (!a->projectm) {
         log_error("projectm_create failed; is the GL context at least GLES 3.0?");
+        /* The commonest cause by far: a desktop-GL libprojectM build, whose
+         * GladLoader rejects the GLES context this app's ES shaders need. */
+        log_error("hint: a desktop-GL libprojectM build rejects GLES contexts;"
+                  " rebuild it with GLES support (on Gentoo: the"
+                  " media-libs/libprojectm gles2-only USE flag)");
         return false;
     }
 
