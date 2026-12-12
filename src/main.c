@@ -1607,13 +1607,13 @@ static void build_ui(app *a)
     gtk_widget_set_halign(a->title_label, GTK_ALIGN_CENTER);
     adw_header_bar_set_title_widget(ADW_HEADER_BAR(a->headerbar), a->title_label);
 
-    adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
-
     GtkWidget *browser_button = gtk_button_new_from_icon_name("view-list-symbolic");
     gtk_widget_set_tooltip_text(browser_button, "Preset Browser");
     gtk_widget_add_css_class(browser_button, "flat");
     g_signal_connect(browser_button, "clicked", G_CALLBACK(on_browser_clicked), a);
-    adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), browser_button);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), browser_button);
+
+    adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
 
     gtk_revealer_set_child(GTK_REVEALER(a->revealer), a->headerbar);
 
