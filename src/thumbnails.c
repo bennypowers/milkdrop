@@ -26,6 +26,12 @@
  * stacking up within a frame burst. */
 #define GENERATE_INTERVAL 0.15
 
+/* Per-call render budget while generating: a preset's synthetic song is
+ * rendered across several thumb_gen_frame calls (each chunk ~1ms) so the
+ * main loop never blocks on a whole song - typing in the browser would
+ * otherwise stall the UI on every request. */
+#define GENERATE_BUDGET_SECONDS 0.005
+
 /* Cache budget: evict by access time down to the low watermark once the
  * high watermark is crossed. At ~30-90KB per PNG the high watermark bounds
  * the cache at roughly 30-90MB. */
@@ -59,7 +65,14 @@ struct thumb_gen {
     GQueue *pending;        /* char* paths, FIFO */
     GHashTable *queued;     /* path -> TRUE, membership for pending */
     GHashTable *failed;     /* path -> TRUE, in-memory only */
-    char *loading;          /* path currently being generated */
+
+    /* Incremental generation state: the current preset's song is rendered
+     * across several thumb_gen_frame calls; all NULL when idle. */
+    char *current;
+    float *song;
+    size_t song_frames;
+    size_t song_off;
+    double song_time;
 
     thumb_gen_callback on_generated;
     void *cb_data;
@@ -355,8 +368,8 @@ static void on_preset_failed(const char *filename, const char *message,
     (void)filename;
     thumb_gen *g = user_data;
     log_debug("thumb: preset failed: %s", message ? message : "?");
-    if (g->loading)
-        g_hash_table_add(g->failed, g_strdup(g->loading));
+    if (g->current)
+        g_hash_table_add(g->failed, g_strdup(g->current));
 }
 
 /* ------------------------------------------------------------------ */
@@ -411,6 +424,8 @@ static bool ensure_gl(thumb_gen *g)
 /* Generation                                                          */
 /* ------------------------------------------------------------------ */
 
+static void continue_generate(thumb_gen *g);
+
 static void generate_one(thumb_gen *g, const char *preset_path)
 {
     char *cache = cache_path_for(g, preset_path);
@@ -428,7 +443,7 @@ static void generate_one(thumb_gen *g, const char *preset_path)
     }
 
     log_debug("thumb: generating %s", preset_path);
-    g->loading = (char *)preset_path;
+    g->current = g_strdup(preset_path);
     projectm_set_window_size(g->projectm, THUMB_WIDTH, THUMB_HEIGHT);
     projectm_load_preset_file(g->projectm, preset_path, false);
 
@@ -436,36 +451,58 @@ static void generate_one(thumb_gen *g, const char *preset_path)
      * last frame, so beat-reactive layers show a representative state
      * instead of frame zero. Every frame clears the target first: that is
      * projectM's contract (its own test UI clears before each render), and
-     * without it frames accumulate on top of each other in the reused FBO. */
+     * without it frames accumulate on top of each other in the reused FBO.
+     * The song is rendered incrementally by continue_generate() so the main
+     * loop stays responsive. */
     const uint64_t seed = seed_from_path(preset_path);
     const double capture = synth_capture_seconds(seed);
-    const size_t frames = (size_t)(capture * SYNTH_RATE);
-    float *song = g_malloc(frames * 2 * sizeof(float));
-    if (!song) {
+    g->song_frames = (size_t)(capture * SYNTH_RATE);
+    g->song_off = 0;
+    g->song_time = 0.0;
+    g->song = g_malloc(g->song_frames * 2 * sizeof(float));
+    if (!g->song) {
         log_warn("thumb: out of memory building the synthetic song");
-        g->loading = NULL;
         g_free(cache);
+        g_free(g->current);
+        g->current = NULL;
         return;
     }
+    synth_song(g->song, g->song_frames, seed);
+    g_free(cache);
 
-    synth_song(song, frames, seed);
+    continue_generate(g);
+}
 
+/* Render the current preset's song chunk by chunk, at most
+ * GENERATE_BUDGET_SECONDS of GL work per call; when the song is exhausted,
+ * capture, save and notify. */
+static void continue_generate(thumb_gen *g)
+{
     const size_t chunk = SYNTH_RATE / SYNTH_FPS;
-    double t = 0.0;
-    for (size_t off = 0; off < frames; off += chunk) {
-        const size_t n = frames - off < chunk ? frames - off : chunk;
-        projectm_pcm_add_float(g->projectm, song + off * 2, (unsigned)n,
-                               PROJECTM_STEREO);
-        t += (double)n / SYNTH_RATE;
-        projectm_set_frame_time(g->projectm, t);
+    const double t0 = monotonic_seconds();
+
+    while (g->song_off < g->song_frames &&
+           monotonic_seconds() - t0 < GENERATE_BUDGET_SECONDS) {
+        const size_t n = g->song_frames - g->song_off < chunk
+                             ? g->song_frames - g->song_off
+                             : chunk;
+        projectm_pcm_add_float(g->projectm, g->song + g->song_off * 2,
+                               (unsigned)n, PROJECTM_STEREO);
+        g->song_time += (double)n / SYNTH_RATE;
+        g->song_off += n;
+        projectm_set_frame_time(g->projectm, g->song_time);
 
         p_glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
         p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         p_glClear(GL_COLOR_BUFFER_BIT);
         projectm_opengl_render_frame_fbo(g->projectm, g->fbo);
     }
-    g_free(song);
 
+    if (g->song_off < g->song_frames)
+        return; /* resume on a later frame */
+
+    /* Done: capture the last frame and save it. */
+    char *cache = cache_path_for(g, g->current);
     p_glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
 
     unsigned char *rgba = g_malloc((size_t)THUMB_WIDTH * THUMB_HEIGHT * 4);
@@ -476,18 +513,21 @@ static void generate_one(thumb_gen *g, const char *preset_path)
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     p_glBindTexture(GL_TEXTURE_2D, 0);
 
-    bool saved = save_png(rgba, THUMB_WIDTH, THUMB_HEIGHT, cache);
-    log_debug("thumb: saved=%d -> %s", (int)saved, cache);
+    bool saved = cache && save_png(rgba, THUMB_WIDTH, THUMB_HEIGHT, cache);
+    log_debug("thumb: saved=%d -> %s", (int)saved, cache ? cache : "?");
     if (saved) {
         g->cache_count++;
         evict_if_needed(g);
         if (g->on_generated)
-            g->on_generated(preset_path, g->cb_data);
+            g->on_generated(g->current, g->cb_data);
     }
 
     g_free(rgba);
-    g->loading = NULL;
-    g_free(cache);
+    free(cache);
+    g_free(g->song);
+    g->song = NULL;
+    g_free(g->current);
+    g->current = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -534,7 +574,8 @@ void thumb_gen_free(thumb_gen *g)
     g_queue_free_full(g->pending, g_free);
     g_hash_table_destroy(g->queued);
     g_hash_table_destroy(g->failed);
-    g_free(g->loading);
+    g_free(g->current);
+    g_free(g->song);
     free(g->cache_dir);
     g_free(g);
 }
@@ -578,7 +619,16 @@ void thumb_gen_request(thumb_gen *g, const char *preset_path)
 
 void thumb_gen_frame(thumb_gen *g)
 {
-    if (!g || g_queue_is_empty(g->pending))
+    if (!g)
+        return;
+
+    /* An in-flight generation gets first claim on the budget. */
+    if (g->current) {
+        continue_generate(g);
+        return;
+    }
+
+    if (g_queue_is_empty(g->pending))
         return;
 
     double now = monotonic_seconds();

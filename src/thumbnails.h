@@ -10,8 +10,9 @@
  * synth_song in thumbnails.c), and the last frame is saved as a PNG in
  * ~/.cache/milkdrop/thumbnails. Generation is strictly lazy: the browser
  * enqueues what is on screen, and the render loop spends a small per-frame
- * budget on it (at most one thumbnail per short interval) so the live
- * visualizer never stutters more than one generation.
+ * budget on it - a preset's song is rendered across several frames so the
+ * live visualizer (and typing in the browser) never blocks on a whole
+ * generation.
  *
  * All functions must be called from the main thread; the generate step from
  * the render callback (needs a current GL context). */
