@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <!-- Prefix is the app root so files land at
+       /dev/bennypowers/Milkdrop/icons/<name>, matching the
+       gtk_icon_theme_add_resource_path() call in main.c. -->
+  <gresource prefix="/dev/bennypowers/Milkdrop">
+    <file>icons/heart-filled-symbolic.svg</file>
+    <file>icons/heart-outline-symbolic.svg</file>
+    <file compressed="true">icons/ATTRIBUTION.md</file>
+  </gresource>
+</gresources>

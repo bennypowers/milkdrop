@@ -79,6 +79,28 @@ if(MILKDROP_BUILD_APP)
 
     pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
 
+    # Thumbnail PNG writing (pulled in by GTK anyway, but link it
+    # explicitly since we call gdk_pixbuf_* directly).
+    pkg_check_modules(GDK_PIXBUF REQUIRED gdk-pixbuf-2.0)
+
+    # glib-compile-resources for the embedded heart icons.
+    find_program(GLIB_COMPILE_RESOURCES NAMES glib-compile-resources REQUIRED)
+
+    set(GRESOURCE_XML "${CMAKE_CURRENT_SOURCE_DIR}/data/milkdrop.gresource.xml")
+    set(GRESOURCE_C "${CMAKE_CURRENT_BINARY_DIR}/milkdrop.gresource.c")
+    add_custom_command(
+        OUTPUT "${GRESOURCE_C}"
+        COMMAND "${GLIB_COMPILE_RESOURCES}"
+                --generate-source
+                --sourcedir=${CMAKE_CURRENT_SOURCE_DIR}/data
+                --target=${GRESOURCE_C}
+                ${GRESOURCE_XML}
+        DEPENDS "${GRESOURCE_XML}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/data/icons/heart-filled-symbolic.svg"
+                "${CMAKE_CURRENT_SOURCE_DIR}/data/icons/heart-outline-symbolic.svg"
+                "${CMAKE_CURRENT_SOURCE_DIR}/data/icons/ATTRIBUTION.md"
+        VERBATIM)
+
     find_library(M_LIBRARY m)
     find_library(DL_LIBRARY dl)
     find_library(PTHREAD_LIBRARY pthread)
@@ -89,6 +111,8 @@ if(MILKDROP_BUILD_APP)
         src/main.c
         src/gloader.c
         src/audio.c
+        src/thumbnails.c
+        "${GRESOURCE_C}"
         $<TARGET_OBJECTS:milkdrop_core>)
 
     target_include_directories(milkdrop PRIVATE
@@ -98,7 +122,8 @@ if(MILKDROP_BUILD_APP)
         ${GTK4_INCLUDE_DIRS}
         ${LIBADWAITA_INCLUDE_DIRS}
         ${EGL_INCLUDE_DIRS}
-        ${PIPEWIRE_INCLUDE_DIRS})
+        ${PIPEWIRE_INCLUDE_DIRS}
+        ${GDK_PIXBUF_INCLUDE_DIRS})
 
     target_link_libraries(milkdrop PRIVATE
         libprojectM::projectM
@@ -106,6 +131,7 @@ if(MILKDROP_BUILD_APP)
         ${LIBADWAITA_LIBRARIES}
         ${EGL_LIBRARIES}
         ${PIPEWIRE_LIBRARIES}
+        ${GDK_PIXBUF_LIBRARIES}
         ${M_LIBRARY}
         ${DL_LIBRARY}
         ${PTHREAD_LIBRARY})
