@@ -20,7 +20,6 @@ void config_set_defaults(milkdrop_config *cfg)
     cfg->beat_sensitivity = 1.0f;
     cfg->preset_duration = 0.0;
     cfg->sink_override[0] = '\0';
-    cfg->idle_inhibit = true;
     cfg->fullscreen = false;
     cfg->autohide = true;
     cfg->resume_last = true;
@@ -107,8 +106,6 @@ static void apply_line(milkdrop_config *cfg, char *line)
             cfg->preset_duration = 0.0;
     } else if (strcmp(key, "sink") == 0) {
         snprintf(cfg->sink_override, sizeof(cfg->sink_override), "%s", value);
-    } else if (strcmp(key, "idle_inhibit") == 0) {
-        cfg->idle_inhibit = parse_bool(value);
     } else if (strcmp(key, "fullscreen") == 0) {
         cfg->fullscreen = parse_bool(value);
     } else if (strcmp(key, "autohide") == 0) {

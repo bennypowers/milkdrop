@@ -25,7 +25,6 @@ typedef struct {
     float beat_sensitivity; /* Passed to projectm_set_beat_sensitivity. */
     double preset_duration; /* Auto-advance interval in seconds; 0 disables. */
     char sink_override[128];/* PipeWire node name prefix, "" for default. */
-    bool idle_inhibit;      /* Hold an idle inhibitor while audio plays. */
     bool fullscreen;        /* Start fullscreen. */
     bool autohide;          /* Auto-hide the header bar when idle. */
     bool resume_last;       /* Resume the last preset on launch; false = random. */
