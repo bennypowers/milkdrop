@@ -68,6 +68,13 @@ typedef struct {
     uint32_t target_sink_id;
     bool have_target_sink;
 
+    /* Set by the registry listener when the global we target (sink or
+     * monitor) goes away. The capture thread checks it after every wake and
+     * reconnects immediately, instead of waiting out the 1 Hz retry pacing.
+     * The pacing remains as backoff for failures we did not see coming
+     * (profile switches, daemon restarts). */
+    _Atomic bool target_gone;
+
     /* Timestamp of the last buffer that carried audible signal. Capture
      * streams deliver silence continuously while a sink exists, so sample
      * *arrival* is not a usable idle signal; peak energy is. */

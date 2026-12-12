@@ -117,11 +117,17 @@ static void registry_global_remove(void *data, uint32_t id)
         cap->have_monitor = false;
         free(cap->monitor_serial);
         cap->monitor_serial = NULL;
+        atomic_store_explicit(&cap->target_gone, true, memory_order_relaxed);
     }
 
     for (size_t i = 0; i < cap->n_sinks; i++) {
         if (cap->sinks[i].id == id) {
             log_debug("audio: sink node %u went away", id);
+            if (cap->have_target_sink && id == cap->target_sink_id) {
+                log_info("audio: target sink %u went away; reconnecting", id);
+                atomic_store_explicit(&cap->target_gone, true,
+                                      memory_order_relaxed);
+            }
             free(cap->sinks[i].serial);
             cap->sinks[i] = cap->sinks[--cap->n_sinks];
             break;
@@ -267,12 +273,14 @@ static void on_process(void *data)
     }
 
     size_t frame_size = (size_t)(cap->channels * cap->sample_bytes);
-    if (frame_size == 0)
+    if (frame_size == 0) {
+        pw_stream_queue_buffer(cap->stream, buf);
         return;
+    }
 
     size_t frame_count = d->chunk->size / frame_size;
 
-    if (frame_size == 0 || frame_count == 0) {
+    if (frame_count == 0) {
         pw_stream_queue_buffer(cap->stream, buf);
         return;
     }
@@ -545,11 +553,12 @@ static void *capture_thread(void *user_data)
      * across the whole loop.
      *
      * Sink-follow: when the targeted sink disappears (unplug, profile
-     * switch) the stream goes to ERROR/UNCONNECTED and the registry drops
-     * the global. We rebuild the stream against whatever sink now looks
-     * busiest. Playback migrating to a different sink while this one keeps
-     * working is caught by the retarget check. Retries are paced at ~1 Hz
-     * so a sink-less system does not spin. */
+     * switch) the registry drops its global, which sets target_gone; the
+     * stream also goes to ERROR/UNCONNECTED. We rebuild against whatever
+     * sink now looks busiest. Playback migrating to a different sink while
+     * this one keeps working is caught by the retarget check. A removal we
+     * saw coming (target_gone) reconnects immediately; anything else is
+     * paced at ~1 Hz so a sink-less system does not spin. */
     double next_retry = 0.0;
 
     while (!atomic_load_explicit(&cap->quit, memory_order_relaxed)) {
@@ -571,13 +580,21 @@ static void *capture_thread(void *user_data)
             retarget = best && best->id != cap->target_sink_id;
         }
 
-        if (!broken && !retarget)
-            continue;
-
-        double now = monotonic_seconds();
-        if (now < next_retry)
-            continue;
-        next_retry = now + 1.0;
+        if (!broken && !retarget) {
+            /* Not broken by our reckoning, but the registry may have just
+             * told us our target vanished before the stream noticed. */
+            if (!atomic_exchange_explicit(&cap->target_gone, false,
+                                          memory_order_relaxed))
+                continue;
+            log_info("audio: target gone per registry; reconnecting");
+        } else {
+            atomic_store_explicit(&cap->target_gone, false,
+                                  memory_order_relaxed);
+            double now = monotonic_seconds();
+            if (now < next_retry)
+                continue;
+            next_retry = now + 1.0;
+        }
 
         /* Let the registry deliver pending removal/addition events before
          * re-picking a target. */
@@ -616,6 +633,7 @@ bool audio_capture_start(audio_capture *cap, const char *sink_override)
     atomic_store(&cap->quit, false);
     atomic_store(&cap->streaming, false);
     atomic_store(&cap->last_active_ns, 0);
+    atomic_store(&cap->target_gone, false);
 
     if (sink_override && *sink_override)
         snprintf(cap->sink_override, sizeof(cap->sink_override), "%s", sink_override);
@@ -634,10 +652,7 @@ bool audio_capture_start(audio_capture *cap, const char *sink_override)
 
     if (pw_thread_loop_start(cap->loop) < 0) {
         log_error("audio: pw_thread_loop_start failed");
-        pw_thread_loop_destroy(cap->loop);
-        cap->loop = NULL;
-        pcm_ring_free(&cap->ring);
-        return false;
+        goto fail_ring;
     }
 
     pw_thread_loop_lock(cap->loop);
@@ -646,14 +661,14 @@ bool audio_capture_start(audio_capture *cap, const char *sink_override)
     if (!cap->context) {
         log_error("audio: pw_context_new failed");
         pw_thread_loop_unlock(cap->loop);
-        return false;
+        goto fail_loop;
     }
 
     cap->core = pw_context_connect(cap->context, NULL, 0);
     if (!cap->core) {
         log_error("audio: pw_context_connect failed (is the PipeWire daemon running?)");
         pw_thread_loop_unlock(cap->loop);
-        return false;
+        goto fail_loop;
     }
 
     pw_thread_loop_unlock(cap->loop);
@@ -663,11 +678,32 @@ bool audio_capture_start(audio_capture *cap, const char *sink_override)
         log_error("audio: could not start capture thread");
         cap->thread = (pthread_t)0;
         cap->thread_started = false;
-        return false;
+        goto fail_core;
     }
     cap->thread_started = true;
 
     return true;
+
+fail_core:
+    /* Same teardown contract as audio_capture_stop: core and context must
+     * go before the loop stops, while the loop is locked. */
+    pw_thread_loop_lock(cap->loop);
+    if (cap->core) {
+        pw_core_disconnect(cap->core);
+        cap->core = NULL;
+    }
+    if (cap->context) {
+        pw_context_destroy(cap->context);
+        cap->context = NULL;
+    }
+    pw_thread_loop_unlock(cap->loop);
+fail_loop:
+    pw_thread_loop_stop(cap->loop);
+    pw_thread_loop_destroy(cap->loop);
+    cap->loop = NULL;
+fail_ring:
+    pcm_ring_free(&cap->ring);
+    return false;
 }
 
 void audio_capture_stop(audio_capture *cap)
