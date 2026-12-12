@@ -27,7 +27,7 @@
 #include "util.h"
 
 #define APP_NAME "milkdrop"
-#define APP_ID "dev.bennyp.milkdrop"
+#define APP_ID "dev.bennypowers.Milkdrop"
 
 /* Idle throttle: after this many seconds without audio, drop to a low
  * frame rate. projectM keeps animating on wall-clock time, so a slow frame

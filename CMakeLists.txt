@@ -81,3 +81,11 @@ target_compile_options(milkdrop PRIVATE
 
 include(GNUInstallDirs)
 install(TARGETS milkdrop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+# Desktop entry + app icon, both named after the application id. The icon
+# SVG is generated separately; this rule is wired up now so packaging picks
+# it up as soon as the file lands.
+install(FILES dev.bennypowers.Milkdrop.desktop
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(FILES dev.bennypowers.Milkdrop.svg
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")

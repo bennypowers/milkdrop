@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=milkdrop
+Comment=MilkDrop-compatible music visualizer
+Exec=milkdrop
+Icon=dev.bennypowers.Milkdrop
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=milkdrop;milk;visualizer;music;
+StartupNotify=true
+StartupWMClass=dev.bennypowers.Milkdrop
