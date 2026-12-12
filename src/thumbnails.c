@@ -119,14 +119,14 @@ static bool mkdir_p(const char *path)
 /* Cache key: sha256 of "version|path|mtime|size". Editing or moving the
  * preset changes the key, so stale images regenerate under a new name.
  * The version prefix invalidates entries produced by older generators
- * (e.g. before the per-preset song and the FBO clear fix). */
+ * (v1/v2: striped by a pixbuf rowstride bug in save_png). */
 static char *cache_path_for(thumb_gen *g, const char *preset_path)
 {
     struct stat st;
     if (stat(preset_path, &st) != 0)
         return NULL;
 
-    char *meta = g_strdup_printf("v2|%s|%lld|%lld", preset_path,
+    char *meta = g_strdup_printf("v3|%s|%lld|%lld", preset_path,
                                  (long long)st.st_mtime, (long long)st.st_size);
     GChecksum *cs = g_checksum_new(G_CHECKSUM_SHA256);
     g_checksum_update(cs, (const guchar *)meta, strlen(meta));
@@ -312,13 +312,27 @@ static void pixbuf_free_cb(guchar *data, gpointer user_data)
 static bool save_png(const unsigned char *rgba, size_t w, size_t h,
                      const char *path)
 {
-    /* The pixbuf takes ownership of `data` and frees it through the destroy
-     * notify, so hand it a copy and keep `rgba` ours to free. */
+    /* Two pixbuf quirks, both learned the hard way:
+     *  - projectM's output alpha is unused (the colors live in RGB with
+     *    a=0), so take the RGB bytes as-is;
+     *  - its PNG writer packs RGB pixbufs at 3 bytes/pixel and ignores a
+     *    4-byte rowstride, so handing it the RGBA readback verbatim
+     *    stripes the image into phase-cycled rainbow lines.
+     * Unpack to packed RGB here and the pixbuf takes ownership as before. */
+    unsigned char *rgb = g_malloc(w * h * 3);
+    for (size_t i = 0; i < w * h; i++) {
+        rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+
     GdkPixbuf *pb = gdk_pixbuf_new_from_data(
-        g_memdup2(rgba, w * h * 4), GDK_COLORSPACE_RGB, FALSE, 8,
-        (int)w, (int)h, (int)(w * 4), pixbuf_free_cb, NULL);
-    if (!pb)
+        rgb, GDK_COLORSPACE_RGB, FALSE, 8,
+        (int)w, (int)h, (int)(w * 3), pixbuf_free_cb, NULL);
+    if (!pb) {
+        g_free(rgb);
         return false;
+    }
 
     /* Write next to the target and rename, so a crash never leaves a
      * half-written cache entry that would read as valid. */
