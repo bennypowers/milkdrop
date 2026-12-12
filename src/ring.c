@@ -91,19 +91,16 @@ size_t pcm_ring_push(pcm_ring *ring, const float *samples, size_t frame_count)
     size_t free_samples = ring->capacity - (write - read);
     size_t want_samples = frame_count * ring->channels;
 
-    /* Full: drop the oldest frames. Moving the read index forward keeps the
-     * indices monotonic, so the mask arithmetic stays valid forever. */
+    /* Full: drop the incoming frames and return. Deliberately NOT
+     * drop-oldest: overwriting samples the consumer has claimed but not
+     * yet read is a data race on the buffer itself (TSan flags it, and the
+     * consumer would see torn frames). Dropping newest keeps the ring
+     * strictly single-writer per region. Worst case the consumer drains a
+     * backlog of at most `capacity` stale frames after a render stall. */
     if (want_samples > free_samples) {
-        size_t overflow = want_samples - free_samples;
-        if (overflow > ring->capacity)
-            overflow = ring->capacity;
-        read += overflow;
-        atomic_store_explicit(&ring->read_index, read, memory_order_release);
-        log_debug("pcm ring: dropped %zu samples (%.1f ms at 48k)",
-                  overflow, (double)overflow / 48.0);
-        want_samples = frame_count * ring->channels;
-        if (want_samples > ring->capacity)
-            want_samples = ring->capacity;
+        log_debug("pcm ring: full, dropping %zu frames",
+                  frame_count - free_samples / ring->channels);
+        return 0;
     }
 
     ring_copy_in(ring, &write, samples, want_samples);
@@ -127,6 +124,9 @@ size_t pcm_ring_pop(pcm_ring *ring, float *dst, size_t max_frames)
     size_t take_frames = available_frames < max_frames ? available_frames : max_frames;
     size_t take_samples = take_frames * ring->channels;
 
+    /* read_index has exactly one writer (this side), so a plain release
+     * store is enough; the producer synchronizes on it with an acquire
+     * load. */
     ring_copy_out(ring, &read, dst, take_samples);
 
     atomic_store_explicit(&ring->read_index, read, memory_order_release);
