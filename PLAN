@@ -191,6 +191,19 @@ Verified against a minimal EGL client on the same compositor: same rate.
 Consequence for debugging: measure fps only while the window is on the
 active workspace, or every pacing measurement is meaningless.
 
+### 6. GtkGLArea renders to a framebuffer object, not the default fb 0
+
+After the GTK4 conversion the window showed translucent and empty, with no
+visualizer. Diagnosis: inside a GtkGLArea render signal the bound render
+target is a *framebuffer object* (e.g. id 1), and the default framebuffer 0
+is `GL_FRAMEBUFFER_UNDEFINED` — there is no EGL default framebuffer in this
+path. The blit still bound fb 0 (as the old EGL/wayland code did), so every
+frame raised `GL_INVALID_FRAMEBUFFER_OPERATION` (0x506). Fix: capture
+`GL_FRAMEBUFFER_BINDING` at the start of the render and blit into that
+object. Also drive the GLArea with auto-render + `queue_draw` so GtkGLArea
+presents the buffer; the old `queue_render` + `auto_render=FALSE` path fired
+the render signal but never swapped.
+
 ## Build order
 
 1. EGL + xdg-shell window + static projectM render, no audio.
