@@ -2554,7 +2554,6 @@ static void show_preset_browser(app *a)
     GtkWidget *filter = gtk_toggle_button_new();
     gtk_button_set_icon_name(GTK_BUTTON(filter), "heart-outline-symbolic");
     gtk_widget_set_tooltip_text(filter, "Show favourites only");
-    gtk_widget_add_css_class(filter, "pill");
 
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), filter);
 
@@ -2823,6 +2822,7 @@ static void build_ui(app *a)
     gtk_button_set_icon_name(GTK_BUTTON(a->favourite_button),
                              "heart-outline-symbolic");
     gtk_widget_set_tooltip_text(a->favourite_button, "Add to favourites (s)");
+    gtk_widget_add_css_class(a->favourite_button, "flat");
     {
         guint favh = g_signal_connect(a->favourite_button, "toggled",
                                       G_CALLBACK(on_favourite_button_toggled),
