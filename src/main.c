@@ -1672,7 +1672,7 @@ static void show_about(app *a)
 {
     AdwAboutDialog *dlg = ADW_ABOUT_DIALOG(adw_about_dialog_new());
     adw_about_dialog_set_application_name(dlg, APP_NAME);
-    adw_about_dialog_set_version(dlg, "0.1.0");
+    adw_about_dialog_set_version(dlg, APP_VERSION);
     adw_about_dialog_set_developer_name(dlg, "bennyp");
     adw_about_dialog_set_comments(dlg,
         "A standalone MilkDrop-compatible music visualizer for Wayland, "

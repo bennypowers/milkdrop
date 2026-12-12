@@ -140,6 +140,9 @@ if(MILKDROP_BUILD_APP)
         -Wall -Wextra -Wshadow -Wpointer-arith -Wstrict-prototypes
         -Wmissing-prototypes)
 
+    target_compile_definitions(milkdrop PRIVATE
+        APP_VERSION="${PROJECT_VERSION}")
+
     # -----------------------------------------------------------------------
     # Install
     # -----------------------------------------------------------------------
