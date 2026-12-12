@@ -37,8 +37,12 @@
 #define MAX_PENDING 256
 
 /* Synthetic-audio length fed before rendering a thumbnail, so presets that
- * react to beats show a representative frame instead of frame zero. */
-#define SYNTH_SECONDS 8.0
+ * react to beats show a representative frame instead of frame zero. The
+ * capture point (and the "song" itself) varies per preset; see
+ * synth_song(). */
+#define SYNTH_MIN_SECONDS 4.0
+#define SYNTH_MAX_SECONDS 8.0
+#define SYNTH_FPS 30
 #define SYNTH_RATE 48000
 
 struct thumb_gen {
@@ -112,15 +116,17 @@ static bool mkdir_p(const char *path)
     return ok;
 }
 
-/* Cache key: sha256 of "path|mtime|size". Editing or moving the preset
- * changes the key, so stale images regenerate under a new name. */
+/* Cache key: sha256 of "version|path|mtime|size". Editing or moving the
+ * preset changes the key, so stale images regenerate under a new name.
+ * The version prefix invalidates entries produced by older generators
+ * (e.g. before the per-preset song and the FBO clear fix). */
 static char *cache_path_for(thumb_gen *g, const char *preset_path)
 {
     struct stat st;
     if (stat(preset_path, &st) != 0)
         return NULL;
 
-    char *meta = g_strdup_printf("%s|%lld|%lld", preset_path,
+    char *meta = g_strdup_printf("v2|%s|%lld|%lld", preset_path,
                                  (long long)st.st_mtime, (long long)st.st_size);
     GChecksum *cs = g_checksum_new(G_CHECKSUM_SHA256);
     g_checksum_update(cs, (const guchar *)meta, strlen(meta));
@@ -203,52 +209,94 @@ static void evict_if_needed(thumb_gen *g)
 /* Synthetic audio                                                     */
 /* ------------------------------------------------------------------ */
 
-/* A decaying pulse train with a bass tone: enough structure for beat
- * detection and motion in the preset to produce a lively frame. Built once
- * per process (identical content every time) and freed with the module. */
-static float *synth_buf = NULL;
-static size_t synth_frames = 0;
+/* Small deterministic PRNG (splitmix64): each preset gets its own "song"
+ * (tempo, key, drum pattern, capture point), so thumbnails differ per
+ * preset while staying stable for a given one. */
+typedef struct {
+    uint64_t state;
+} thumb_rng;
 
-static float *synth_audio(void)
+static uint64_t thumb_rng_next(thumb_rng *r)
 {
-    if (synth_buf)
-        return synth_buf;
+    uint64_t z = (r->state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
-    size_t frames = (size_t)(SYNTH_SECONDS * SYNTH_RATE);
-    float *buf = g_malloc0(frames * 2 * sizeof(float));
-    if (!buf)
-        return NULL;
+static double thumb_rng_unit(thumb_rng *r)
+{
+    return (double)(thumb_rng_next(r) >> 11) * (1.0 / 9007199254740992.0);
+}
 
-    const double beat_period = 0.5; /* 120 BPM */
+/* FNV-1a over the path: stable across runs and processes. */
+static uint64_t seed_from_path(const char *path)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = path; *p; p++) {
+        h ^= (unsigned char)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* A short band-limited "song": kick, backbeat snare and hat ticks (sine
+ * bursts, not white noise - presets that analyse the waveform alias pure
+ * noise into vertical fringes), a sustained bass, and a detuned pad.
+ * Filled into `buf` (frames * 2 floats, stereo-interleaved). */
+static void synth_song(float *buf, size_t frames, uint64_t seed)
+{
+    thumb_rng r = { seed ? seed : 1 };
+    const double bpm = 75.0 + thumb_rng_unit(&r) * 65.0;
+    const double beat = 60.0 / bpm;
+    const double bass_f = 45.0 + thumb_rng_unit(&r) * 35.0;
+    const int kick_pat = (int)(thumb_rng_next(&r) % 3);
+    const double pad_base = 110.0 + thumb_rng_unit(&r) * 110.0;
+    static const double pad_mult[4] = { 1.0, 1.2, 1.5, 1.8 };
+
     for (size_t i = 0; i < frames; i++) {
-        double t = (double)i / SYNTH_RATE;
-        double frac = fmod(t, beat_period) / beat_period;
-        double beat = exp(-frac * 8.0);
-        double bass = 0.6 * sin(2.0 * M_PI * 55.0 * t)
-                    + 0.3 * sin(2.0 * M_PI * 220.0 * t);
-        float v = (float)(beat * bass * 0.8);
+        const double t = (double)i / SYNTH_RATE;
+        const double beat_idx = floor(t / beat);
+        const double pos = t - beat_idx * beat;
+
+        double kick = 0.0;
+        const int kick_on = kick_pat == 0 ? 1
+                          : kick_pat == 1 ? ((int)beat_idx % 2 == 0)
+                          : ((int)beat_idx % 4 == 0 ||
+                             ((int)beat_idx % 4 == 2 && fmod(t, beat) > beat * 0.5));
+        if (kick_on)
+            kick = exp(-pos * 9.0) *
+                   sin(2.0 * M_PI * (40.0 * pos + 60.0 * pos * exp(-pos * 6.0)));
+
+        double snare = 0.0;
+        if ((int)beat_idx % 2 == 1)
+            snare = 0.30 * (sin(2.0 * M_PI * 1800.0 * pos) +
+                            0.6 * sin(2.0 * M_PI * 3200.0 * pos)) *
+                    exp(-pos * 20.0);
+
+        const double hp = fmod(t, beat * 0.5);
+        const double hat = 0.10 * sin(2.0 * M_PI * 6000.0 * hp) * exp(-hp * 60.0);
+
+        const double bass = 0.32 * sin(2.0 * M_PI * bass_f * t) *
+                            (0.75 + 0.25 * sin(2.0 * M_PI * t / (beat * 8.0)));
+
+        const int chord = (int)(beat_idx / 8) % 4;
+        const double f = pad_base * pad_mult[chord];
+        const double vib = 1.0 + 0.004 * sin(2.0 * M_PI * 0.35 * t);
+        const double pad = 0.10 * (sin(2.0 * M_PI * f * vib * t) +
+                                   0.7 * sin(2.0 * M_PI * f * 1.005 * t) +
+                                   0.5 * sin(2.0 * M_PI * f * 2.0 * t));
+
+        const float v = (float)(tanh(kick + snare + hat + bass + pad) * 0.9);
         buf[i * 2 + 0] = v;
         buf[i * 2 + 1] = v;
     }
-
-    synth_buf = buf;
-    synth_frames = frames;
-    return buf;
 }
 
-static void feed_synth_audio(thumb_gen *g)
+/* Capture point for a preset: 4..8 s into its song, seeded by the path. */
+static double synth_capture_seconds(uint64_t seed)
 {
-    float *buf = synth_audio();
-    if (!buf)
-        return;
-
-    size_t chunk = 4800;
-    for (size_t off = 0; off < synth_frames; off += chunk) {
-        size_t n = synth_frames - off < chunk ? synth_frames - off : chunk;
-        projectm_pcm_add_float(g->projectm, buf + off * 2, (unsigned)n,
-                               PROJECTM_STEREO);
-    }
-    /* buf is the process-wide cache; freed in thumb_gen_free. */
+    return SYNTH_MIN_SECONDS + (double)(seed % (uint64_t)(SYNTH_MAX_SECONDS - SYNTH_MIN_SECONDS + 1));
 }
 
 /* ------------------------------------------------------------------ */
@@ -370,13 +418,41 @@ static void generate_one(thumb_gen *g, const char *preset_path)
     projectm_set_window_size(g->projectm, THUMB_WIDTH, THUMB_HEIGHT);
     projectm_load_preset_file(g->projectm, preset_path, false);
 
-    /* Fixed point in time with synthetic beat history: the same preset
-     * always produces the same frame. */
-    feed_synth_audio(g);
-    projectm_set_frame_time(g->projectm, SYNTH_SECONDS);
+    /* Render a preset-seeded "song" from the top at SYNTH_FPS and keep the
+     * last frame, so beat-reactive layers show a representative state
+     * instead of frame zero. Every frame clears the target first: that is
+     * projectM's contract (its own test UI clears before each render), and
+     * without it frames accumulate on top of each other in the reused FBO. */
+    const uint64_t seed = seed_from_path(preset_path);
+    const double capture = synth_capture_seconds(seed);
+    const size_t frames = (size_t)(capture * SYNTH_RATE);
+    float *song = g_malloc(frames * 2 * sizeof(float));
+    if (!song) {
+        log_warn("thumb: out of memory building the synthetic song");
+        g->loading = NULL;
+        g_free(cache);
+        return;
+    }
+
+    synth_song(song, frames, seed);
+
+    const size_t chunk = SYNTH_RATE / SYNTH_FPS;
+    double t = 0.0;
+    for (size_t off = 0; off < frames; off += chunk) {
+        const size_t n = frames - off < chunk ? frames - off : chunk;
+        projectm_pcm_add_float(g->projectm, song + off * 2, (unsigned)n,
+                               PROJECTM_STEREO);
+        t += (double)n / SYNTH_RATE;
+        projectm_set_frame_time(g->projectm, t);
+
+        p_glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
+        p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        p_glClear(GL_COLOR_BUFFER_BIT);
+        projectm_opengl_render_frame_fbo(g->projectm, g->fbo);
+    }
+    g_free(song);
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, g->fbo);
-    projectm_opengl_render_frame_fbo(g->projectm, g->fbo);
 
     unsigned char *rgba = g_malloc((size_t)THUMB_WIDTH * THUMB_HEIGHT * 4);
     p_glReadPixels(0, 0, THUMB_WIDTH, THUMB_HEIGHT, GL_RGBA,
@@ -446,8 +522,6 @@ void thumb_gen_free(thumb_gen *g)
     g_hash_table_destroy(g->failed);
     g_free(g->loading);
     free(g->cache_dir);
-    g_free(synth_buf);
-    synth_buf = NULL;
     g_free(g);
 }
 

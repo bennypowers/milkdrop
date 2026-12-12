@@ -6,11 +6,12 @@
 /* Lazy preset thumbnail generation.
  *
  * A second, small projectM instance renders each requested preset into a
- * 320x180 framebuffer while fed a synthetic beat, and the frame is saved as
- * a PNG in ~/.cache/milkdrop/thumbnails. Generation is strictly lazy: the
- * browser enqueues what is on screen, and the render loop spends a small
- * per-frame budget on it (at most one thumbnail per short interval) so the
- * live visualizer never stutters more than a shader compile.
+ * 320x180 framebuffer while fed a per-preset seeded synthetic song (see
+ * synth_song in thumbnails.c), and the last frame is saved as a PNG in
+ * ~/.cache/milkdrop/thumbnails. Generation is strictly lazy: the browser
+ * enqueues what is on screen, and the render loop spends a small per-frame
+ * budget on it (at most one thumbnail per short interval) so the live
+ * visualizer never stutters more than one generation.
  *
  * All functions must be called from the main thread; the generate step from
  * the render callback (needs a current GL context). */
