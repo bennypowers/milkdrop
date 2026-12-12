@@ -837,6 +837,50 @@ static void favourites_load(app *a)
         log_info("favourites: loaded %zu", a->favourites.count);
 }
 
+/* ~/.local/state/milkdrop/favourites-mode: "true"/"false". Missing or
+ * unreadable means off. */
+static bool state_load_favourites_mode(void)
+{
+    char *dir = state_dir_path();
+    if (!dir)
+        return false;
+    char *file = path_join(dir, "favourites-mode");
+    free(dir);
+    if (!file)
+        return false;
+
+    char *contents = read_file_all(file, NULL);
+    free(file);
+    if (!contents)
+        return false;
+
+    bool on = contents[0] == 't' || contents[0] == '1';
+    free(contents);
+    return on;
+}
+
+static void state_save_favourites_mode(bool on)
+{
+    if (!ensure_state_dir())
+        return;
+
+    char *dir = state_dir_path();
+    char *file = path_join(dir, "favourites-mode");
+    free(dir);
+    if (!file)
+        return;
+
+    FILE *f = fopen(file, "w");
+    if (f) {
+        fprintf(f, "%s\n", on ? "true" : "false");
+        fclose(f);
+    } else {
+        log_warn("favourites: cannot write %s: %s", file, strerror(errno));
+    }
+
+    free(file);
+}
+
 static void favourites_save(app *a)
 {
     if (!ensure_state_dir())
@@ -2110,6 +2154,7 @@ static void on_favourites_mode_changed(GSimpleAction *action, GVariant *value,
     if (a->title_heart)
         gtk_widget_set_visible(a->title_heart, on);
 
+    state_save_favourites_mode(on);
     log_info("favourites mode: %s", on ? "on" : "off");
 }
 
@@ -2315,6 +2360,20 @@ static void on_activate(GApplication *application, gpointer user_data)
     }
 
     favourites_load(a);
+
+    /* Restore the favourites-only mode from the state dir, syncing both
+     * the menu action's checkmark and the title heart. */
+    a->favourites_mode = state_load_favourites_mode();
+    if (a->title_heart)
+        gtk_widget_set_visible(a->title_heart, a->favourites_mode);
+    GAction *mode_action =
+        g_action_map_lookup_action(G_ACTION_MAP(a->window), "favourites-mode");
+    if (G_IS_SIMPLE_ACTION(mode_action))
+        g_simple_action_set_state(
+            G_SIMPLE_ACTION(mode_action),
+            g_variant_new_boolean(a->favourites_mode));
+    if (a->favourites_mode)
+        log_info("favourites mode: on (restored)");
 
     /* Thumbnail texture search paths: expanded and validated once, kept
      * for the process lifetime (thumb_gen borrows them). */

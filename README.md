@@ -22,6 +22,6 @@ A MilkDrop-compatible music visualizer: projectM presets under a GTK4/libadwaita
 Favourites live in the preset browser (heart buttons on each tile, heart
 filter in the toolbar) and in the header bar. "Play favourites only" in the
 main menu scopes next/previous/random — and projectM's own auto-advance —
-to your favourites.
+to your favourites; the mode is remembered across sessions.
 
 
