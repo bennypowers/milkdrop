@@ -2448,6 +2448,38 @@ static void on_browser_clicked(GtkButton *button, gpointer user_data)
     show_preset_browser((app *)user_data);
 }
 
+/* Type-to-search, captive-modal style (the pattern shuk uses): while the
+ * browser is open, any printable keystroke that isn't already going into
+ * the entry lands in it and focuses it, so the grid never swallows keys. */
+static gboolean on_browser_key_pressed(GtkEventControllerKey *controller,
+                                       guint keyval, guint keycode,
+                                       GdkModifierType state,
+                                       gpointer user_data)
+{
+    (void)controller; (void)keycode;
+    app *a = user_data;
+
+    if (state & ~(GDK_NO_MODIFIER_MASK | GDK_SHIFT_MASK))
+        return FALSE;
+    gunichar ch = gdk_keyval_to_unicode(keyval);
+    if (!ch || !g_unichar_isgraph(ch))
+        return FALSE;
+    if (!a->browser_search)
+        return FALSE;
+
+    char buf[8];
+    g_unichar_to_utf8(ch, buf);
+    gtk_editable_set_text(GTK_EDITABLE(a->browser_search), buf);
+    gtk_widget_grab_focus(a->browser_search);
+    return TRUE;
+}
+
+static gboolean browser_focus_search_idle(gpointer user_data)
+{
+    gtk_widget_grab_focus(GTK_WIDGET(user_data));
+    return G_SOURCE_REMOVE;
+}
+
 static void show_preset_browser(app *a)
 {
     AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
@@ -2466,13 +2498,21 @@ static void show_preset_browser(app *a)
     gtk_widget_set_tooltip_text(filter, "Show favourites only");
     gtk_widget_add_css_class(filter, "pill");
 
-    adw_header_bar_pack_start(ADW_HEADER_BAR(header), search);
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), filter);
 
     /* AdwToolbarView is the canonical dialog chrome: top bar slot for the
      * header, content slot below. */
     GtkWidget *toolbar_view = adw_toolbar_view_new();
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header);
+
+    /* Content: a search row (the shuk layout keeps search out of the header
+     * bar), then the grid / empty-state stack. */
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(search, 12);
+    gtk_widget_set_margin_end(search, 12);
+    gtk_widget_set_margin_top(search, 8);
+    gtk_widget_set_margin_bottom(search, 8);
+    gtk_box_append(GTK_BOX(content), search);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
@@ -2506,9 +2546,18 @@ static void show_preset_browser(app *a)
     GtkWidget *stack = gtk_stack_new();
     gtk_stack_add_named(GTK_STACK(stack), scroller, "grid");
     gtk_stack_add_named(GTK_STACK(stack), empty, "empty");
+    gtk_box_append(GTK_BOX(content), stack);
 
-    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar_view), stack);
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar_view), content);
     adw_dialog_set_child(dialog, toolbar_view);
+
+    /* Captive modal: keys typed anywhere in the dialog go to search. */
+    GtkEventController *key = gtk_event_controller_key_new();
+    g_signal_connect(key, "key-pressed", G_CALLBACK(on_browser_key_pressed), a);
+    gtk_widget_add_controller(GTK_WIDGET(dialog), key);
+
+    /* Land the caret in search so typing works immediately. */
+    g_idle_add(browser_focus_search_idle, search);
 
     /* Track the open browser so favourites toggles can refresh the grid. */
     a->browser_view = grid;
