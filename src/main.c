@@ -21,6 +21,7 @@
 #include "gloader.h"
 #include "presets.h"
 #include "ring.h"
+#include "thumbnails.h"
 #include "util.h"
 
 #define APP_NAME "milkdrop"
@@ -52,10 +53,21 @@ typedef struct {
     GtkWidget *revealer;   /* wraps the header bar so it can fade out */
     GtkWidget *headerbar;
     GtkWidget *title_label;/* current preset name, in the header bar */
+    GtkWidget *title_heart;/* shown while favourites mode is on */
+    GtkWidget *favourite_button; /* header toggle: favourite the current preset */
 
     milkdrop_config config;
     preset_playlist playlist;
     audio_capture audio;
+
+    /* Favourites: paths in insertion order, persisted to the state dir.
+     * favourites_mode scopes n/p/r and projectM's auto-advance to them. */
+    str_list favourites;
+    bool favourites_mode;
+
+    /* Lazy preset thumbnails for the browser grid. */
+    thumb_gen *thumbs;
+    const char **thumb_tex_paths; /* borrowed texture dirs, NULL-terminated */
 
     projectm_handle projectm;
 
@@ -118,6 +130,17 @@ typedef struct {
     /* The framebuffer object GtkGLArea renders into (not the default fb 0,
      * which is UNDEFINED in the GLArea path). */
     GLuint glarea_fbo;
+
+    /* Open preset browser, if any: lets favourites toggles refresh the
+     * grid model while it is on screen. */
+    GtkWidget *browser_view;
+    GtkWidget *browser_search;
+    GtkWidget *browser_filter;
+    GtkWidget *browser_scroller;
+
+    /* Paths whose thumbnails are being generated for visible cells,
+     * mapped to the widgets to update when generation lands. */
+    GHashTable *browser_pending_thumbs; /* path -> ThumbCell* */
 } app;
 
 static app *g_app = NULL;
@@ -126,6 +149,9 @@ static app *g_app = NULL;
 static void apply_preset_change(app *a, const char *path);
 static void set_header_visible(app *a, bool visible);
 static void request_quit(app *a) { a->quit = true; }
+static gboolean browser_refresh_idle(gpointer user_data);
+static bool favourites_contains(app *a, const char *path);
+static void show_preset_browser(app *a);
 
 /* Defer a preset change to the render callback. apply_preset_change touches
  * the GL context (readPixels snapshot); outside on_render the context is not
@@ -762,6 +788,152 @@ static void state_add_recent(const char *path)
     free(file);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Favourites                                                              */
+/* ------------------------------------------------------------------------ */
+
+static bool favourites_contains(app *a, const char *path)
+{
+    if (!path || !*path)
+        return false;
+    for (size_t i = 0; i < a->favourites.count; i++)
+        if (strcmp(a->favourites.items[i], path) == 0)
+            return true;
+    return false;
+}
+
+/* ~/.local/state/milkdrop/favourites, one path per line, insertion order. */
+static void favourites_load(app *a)
+{
+    str_list_init(&a->favourites);
+
+    char *dir = state_dir_path();
+    if (!dir)
+        return;
+    char *file = path_join(dir, "favourites");
+    free(dir);
+    if (!file)
+        return;
+
+    char *contents = read_file_all(file, NULL);
+    free(file);
+    if (!contents)
+        return;
+
+    char *save = NULL;
+    char *line = strtok_r(contents, "\n", &save);
+    while (line) {
+        if (*line && !favourites_contains(a, line)) {
+            if (!str_list_push(&a->favourites, line)) {
+                log_warn("favourites: out of memory loading %s", line);
+                break;
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(contents);
+
+    if (a->favourites.count > 0)
+        log_info("favourites: loaded %zu", a->favourites.count);
+}
+
+static void favourites_save(app *a)
+{
+    if (!ensure_state_dir())
+        return;
+
+    char *dir = state_dir_path();
+    char *file = path_join(dir, "favourites");
+    free(dir);
+    if (!file)
+        return;
+
+    FILE *f = fopen(file, "w");
+    if (f) {
+        for (size_t i = 0; i < a->favourites.count; i++)
+            fprintf(f, "%s\n", a->favourites.items[i]);
+        fclose(f);
+    } else {
+        log_warn("favourites: cannot write %s: %s", file, strerror(errno));
+    }
+
+    free(file);
+}
+
+static void update_favourite_button(app *a);
+
+static void favourites_toggle(app *a, const char *path)
+{
+    if (!path || !*path)
+        return;
+
+    if (favourites_contains(a, path)) {
+        for (size_t i = 0; i < a->favourites.count; i++) {
+            if (strcmp(a->favourites.items[i], path) == 0) {
+                free(a->favourites.items[i]);
+                /* Shift down rather than swap-with-last: the file format is
+                 * documented as insertion order, and a swap would scramble
+                 * it on every removal. */
+                for (size_t j = i; j + 1 < a->favourites.count; j++)
+                    a->favourites.items[j] = a->favourites.items[j + 1];
+                a->favourites.count--;
+                break;
+            }
+        }
+        log_info("favourites: removed %s", path);
+    } else {
+        if (!str_list_push(&a->favourites, path))
+            return;
+        log_info("favourites: added %s", path);
+    }
+
+    favourites_save(a);
+    update_favourite_button(a);
+
+    /* Refresh the browser grid if it is open; deferred so a toggle from a
+     * cell button cannot destroy the widget that emitted the signal. */
+    if (a->browser_view)
+        g_idle_add(browser_refresh_idle, a);
+}
+
+/* The preset currently on screen, or NULL. */
+static const char *current_preset_path(app *a)
+{
+    if (a->playlist.current[0])
+        return a->playlist.current;
+    return NULL;
+}
+
+static void on_favourite_button_clicked(GtkButton *button, gpointer user_data)
+{
+    (void)button;
+    app *a = user_data;
+    const char *path = current_preset_path(a);
+    if (!path) {
+        log_warn("favourites: no current preset");
+        return;
+    }
+    favourites_toggle(a, path);
+}
+
+/* Sync the header button icon with whether the current preset is a
+ * favourite. Runs outside the render pass (idle callback, toggles). */
+static void update_favourite_button(app *a)
+{
+    if (!a->favourite_button)
+        return;
+
+    const char *path = current_preset_path(a);
+    bool fav = path && favourites_contains(a, path);
+
+    gtk_button_set_icon_name(GTK_BUTTON(a->favourite_button),
+                             fav ? "heart-filled-symbolic"
+                                 : "heart-outline-symbolic");
+    gtk_widget_set_tooltip_text(
+        a->favourite_button,
+        fav ? "Remove from favourites (s)" : "Add to favourites (s)");
+}
+
 /* Apply the post-load side effects (window title, state files) outside the
  * render pass. These run inside GtkGLArea's render callback, which GTK4
  * fires during the snapshot pass; touching the widget tree from there
@@ -779,6 +951,7 @@ static gboolean preset_change_idle(gpointer user_data)
     app *a = g_app;
     if (a) {
         update_title(a, args->path);
+        update_favourite_button(a);
         if (args->persist) {
             state_save_current(args->path);
             state_add_recent(args->path);
@@ -795,6 +968,151 @@ static void defer_preset_change_effects(const char *path, bool persist)
     args->path = g_strdup(path);
     args->persist = persist;
     g_idle_add(preset_change_idle, args);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Playlist navigation (favourites-aware)                                  */
+/* ------------------------------------------------------------------------ */
+
+static size_t shuffled_index(const preset_playlist *pl, const char *path)
+{
+    for (size_t i = 0; i < pl->shuffled.count; i++)
+        if (strcmp(pl->shuffled.items[i], path) == 0)
+            return i;
+    return (size_t)-1;
+}
+
+static const char *set_playlist_index(app *a, size_t idx)
+{
+    a->playlist.index = idx;
+    const char *path = a->playlist.shuffled.items[idx];
+    snprintf(a->playlist.current, sizeof(a->playlist.current), "%s", path);
+    return path;
+}
+
+/* Count favourites that are still in the playlist. */
+static size_t favourites_valid_count(app *a)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < a->favourites.count; i++)
+        if (shuffled_index(&a->playlist, a->favourites.items[i]) != (size_t)-1)
+            n++;
+    return n;
+}
+
+/* Step forward (+1) or backward (-1) within the favourites subset, in
+ * shuffled order, wrapping around. Returns NULL when no favourite is in
+ * the playlist. */
+static const char *favourites_step(app *a, int direction)
+{
+    size_t cur = a->playlist.index;
+    ssize_t best = -1;
+
+    for (size_t i = 0; i < a->favourites.count; i++) {
+        size_t idx = shuffled_index(&a->playlist, a->favourites.items[i]);
+        if (idx == (size_t)-1)
+            continue;
+        if (direction > 0) {
+            if (idx > cur && (best < 0 || (size_t)idx < (size_t)best))
+                best = (ssize_t)idx;
+        } else {
+            if (idx < cur && (best < 0 || (size_t)idx > (size_t)best))
+                best = (ssize_t)idx;
+        }
+    }
+
+    if (best < 0) {
+        /* Wrapped: smallest (next) or largest (prev) favourite. */
+        for (size_t i = 0; i < a->favourites.count; i++) {
+            size_t idx = shuffled_index(&a->playlist, a->favourites.items[i]);
+            if (idx == (size_t)-1)
+                continue;
+            if (direction > 0)
+                best = best < 0 ? (ssize_t)idx
+                                : ((size_t)best < idx ? best : (ssize_t)idx);
+            else
+                best = best < 0 ? (ssize_t)idx
+                                : ((size_t)best > idx ? best : (ssize_t)idx);
+        }
+    }
+
+    if (best < 0)
+        return NULL;
+    return set_playlist_index(a, (size_t)best);
+}
+
+static const char *favourites_random(app *a, unsigned seed)
+{
+    size_t valid = favourites_valid_count(a);
+    if (valid == 0)
+        return NULL;
+    if (valid == 1)
+        return favourites_step(a, 1); /* wraps to the only candidate */
+
+    unsigned state = seed ? seed : 0x9e3779b9u;
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    size_t pick = state % (unsigned)valid;
+
+    size_t cur = a->playlist.index;
+    size_t seen = 0;
+    for (size_t i = 0; i < a->favourites.count; i++) {
+        size_t idx = shuffled_index(&a->playlist, a->favourites.items[i]);
+        if (idx == (size_t)-1)
+            continue;
+        if (valid > 1 && idx == cur)
+            continue; /* avoid re-selecting what is on screen */
+        if (seen == pick)
+            return set_playlist_index(a, idx);
+        seen++;
+    }
+
+    /* Fallback: whatever comes first. */
+    for (size_t i = 0; i < a->favourites.count; i++) {
+        size_t idx = shuffled_index(&a->playlist, a->favourites.items[i]);
+        if (idx != (size_t)-1)
+            return set_playlist_index(a, idx);
+    }
+    return NULL;
+}
+
+/* The single funnel every preset advance goes through: n/p/r keys and
+ * projectM's own switch requests (auto-advance, hard cuts). Favourites
+ * mode scopes it to the favourites subset; with no valid favourites it
+ * falls back to the whole playlist. */
+static const char *pick_next(app *a)
+{
+    if (a->favourites_mode && favourites_valid_count(a) > 0)
+        return favourites_step(a, 1);
+    return preset_playlist_next(&a->playlist);
+}
+
+static const char *pick_prev(app *a)
+{
+    if (a->favourites_mode && favourites_valid_count(a) > 0)
+        return favourites_step(a, -1);
+    return preset_playlist_prev(&a->playlist);
+}
+
+static const char *pick_random(app *a)
+{
+    unsigned seed = (unsigned)(monotonic_seconds() * 1000.0) ^ (unsigned)getpid();
+    if (a->favourites_mode && favourites_valid_count(a) > 0)
+        return favourites_random(a, seed);
+    return preset_playlist_random(&a->playlist, seed);
+}
+
+/* projectM asks us for the next preset whenever it wants to switch
+ * (preset duration elapsed, or a beat hard cut). Without this callback the
+ * request goes nowhere and the visualizer sits on one preset forever. */
+static void on_preset_switch_requested(bool is_hard_cut, void *user_data)
+{
+    (void)is_hard_cut;
+    app *a = user_data;
+    const char *path = pick_next(a);
+    if (path)
+        schedule_preset_change(a, path);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -907,6 +1225,11 @@ static bool app_init_gl(app *a)
      * shader-level crossfade. */
     projectm_set_soft_cut_duration(a->projectm, TRANSITION_DURATION);
 
+    /* Route every projectM-initiated switch (auto-advance, hard cuts)
+     * through our playlist, so favourites mode scopes it too. */
+    projectm_set_preset_switch_requested_event_callback(
+        a->projectm, on_preset_switch_requested, a);
+
     load_current_preset(a);
 
     if (a->config.mesh_size > 0)
@@ -1005,6 +1328,10 @@ static gboolean on_render(GtkGLArea *area, GdkGLContext *context, gpointer user_
         projectm_set_window_size(a->projectm, (size_t)w, (size_t)h);
 
     render_frame(a);
+
+    /* Spend a little of this frame's slack generating browser thumbnails;
+     * the queue only fills while the browser is open. */
+    thumb_gen_frame(a->thumbs);
     return TRUE;
 }
 
@@ -1031,7 +1358,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
             gtk_window_fullscreen(GTK_WINDOW(a->window));
         return TRUE;
     case GDK_KEY_n: {
-        const char *path = preset_playlist_next(&a->playlist);
+        const char *path = pick_next(a);
         if (path)
             schedule_preset_change(a, path);
         else
@@ -1039,16 +1366,21 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
         return TRUE;
     }
     case GDK_KEY_p: {
-        const char *path = preset_playlist_prev(&a->playlist);
+        const char *path = pick_prev(a);
         if (path)
             schedule_preset_change(a, path);
         return TRUE;
     }
     case GDK_KEY_r: {
-        unsigned seed = (unsigned)(monotonic_seconds() * 1000.0) ^ (unsigned)getpid();
-        const char *path = preset_playlist_random(&a->playlist, seed);
+        const char *path = pick_random(a);
         if (path)
             schedule_preset_change(a, path);
+        return TRUE;
+    }
+    case GDK_KEY_s: {
+        const char *path = current_preset_path(a);
+        if (path)
+            favourites_toggle(a, path);
         return TRUE;
     }
     case GDK_KEY_Up: {
@@ -1279,6 +1611,7 @@ static void show_shortcuts(app *a)
     add_shortcut(group, "Next preset", "n");
     add_shortcut(group, "Previous preset", "p");
     add_shortcut(group, "Random preset", "r");
+    add_shortcut(group, "Favourite current preset", "s");
     add_shortcut(group, "Toggle fullscreen", "f");
     add_shortcut(group, "Beat sensitivity", "\u2191 / \u2193");
     add_shortcut(group, "Mesh (warp grid) size", "\u2190 / \u2192");
@@ -1316,9 +1649,11 @@ static bool preset_path_matches(const char *path, const char *query)
     return strcasestr(path, query) != NULL;
 }
 
-/* Build a selection model over the playlist paths matching `query`. Each row
- * is a plain GObject carrying its path as data. Caller unrefs the result. */
-static GtkSelectionModel *build_preset_selection(const char *query)
+/* Build a selection model over playlist paths matching `query` and, when
+ * favourites_only, favourited. Each row is a plain GObject carrying its path
+ * as data. Caller unrefs the result. */
+static GtkSelectionModel *build_preset_selection(const char *query,
+                                                 bool favourites_only)
 {
     app *a = g_app;
     GListStore *store = g_list_store_new(G_TYPE_OBJECT);
@@ -1327,6 +1662,8 @@ static GtkSelectionModel *build_preset_selection(const char *query)
         const char *path = a->playlist.paths.items[i];
         if (!preset_path_matches(path, query))
             continue;
+        if (favourites_only && !favourites_contains(a, path))
+            continue;
 
         GObject *obj = g_object_new(G_TYPE_OBJECT, NULL);
         g_object_set_data_full(obj, "path", strdup(path), g_free);
@@ -1334,11 +1671,109 @@ static GtkSelectionModel *build_preset_selection(const char *query)
         g_object_unref(obj); /* the store keeps its own reference */
     }
 
-    /* gtk_single_selection_new() takes ownership of the model (transfer full),
-     * so the store must not be unreffed here. */
+    /* gtk_single_selection_new() takes ownership of the model (transfer
+     * full), so the store must not be unreffed here. */
     GtkSingleSelection *sel =
         GTK_SINGLE_SELECTION(gtk_single_selection_new(G_LIST_MODEL(store)));
     return GTK_SELECTION_MODEL(sel);
+}
+
+static void refresh_browser_model(app *a, bool reset_scroll)
+{
+    if (!a->browser_view)
+        return;
+
+    const char *query = a->browser_search
+        ? gtk_editable_get_text(GTK_EDITABLE(a->browser_search))
+        : "";
+    bool favourites_only = a->browser_filter
+        ? gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->browser_filter))
+        : false;
+
+    /* Rebuilding the model resets the scroll to the top. Favourite toggles
+     * keep the viewport where it was; search/filter changes go to the top,
+     * which is what people expect from a filter change. */
+    GtkAdjustment *vadj = a->browser_scroller
+        ? gtk_scrolled_window_get_vadjustment(
+              GTK_SCROLLED_WINDOW(a->browser_scroller))
+        : NULL;
+    double vpos = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
+
+    GtkSelectionModel *sel = build_preset_selection(query, favourites_only);
+    gtk_list_view_set_model(GTK_LIST_VIEW(a->browser_view), sel);
+    g_object_unref(sel);
+
+    if (!reset_scroll && vadj)
+        gtk_adjustment_set_value(vadj, vpos);
+}
+
+/* Favourites toggles rebuild the grid model on an idle: a toggle emitted
+ * from a cell button must not destroy that button mid-signal. */
+static gboolean browser_refresh_idle(gpointer user_data)
+{
+    refresh_browser_model((app *)user_data, false);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_tile_heart_toggled(GtkToggleButton *button, gpointer user_data)
+{
+    (void)user_data;
+    const char *path = g_object_get_data(G_OBJECT(button), "preset-path");
+    if (!path || !g_app)
+        return;
+
+    /* Flip this button's icon immediately; the model rebuild that follows
+     * will rebind it consistently. */
+    bool now_fav = !gtk_toggle_button_get_active(button);
+    gtk_button_set_icon_name(GTK_BUTTON(button),
+                             now_fav ? "heart-filled-symbolic"
+                                     : "heart-outline-symbolic");
+
+    favourites_toggle(g_app, path);
+}
+
+/* Widgets to update when a pending thumbnail lands, keyed by preset path. */
+typedef struct {
+    GtkWidget *picture;
+    GtkWidget *placeholder;
+} thumb_cell;
+
+/* Generation happens inside the render callback, so widget updates are
+ * deferred to an idle like every other UI side effect. The bound-path
+ * check guards against cells that were recycled to another row in the
+ * meantime. */
+static gboolean thumb_update_idle(gpointer user_data)
+{
+    char *path = user_data;
+    app *a = g_app;
+    if (a && a->browser_pending_thumbs) {
+        thumb_cell *cell =
+            g_hash_table_lookup(a->browser_pending_thumbs, path);
+        if (cell) {
+            const char *bound = g_object_get_data(
+                G_OBJECT(cell->picture), "bound-path");
+            if (bound && strcmp(bound, path) == 0) {
+                char *cache = thumb_gen_cache_path(a->thumbs, path);
+                if (cache) {
+                    log_debug("thumb: updated bound cell for %s", path);
+                    gtk_picture_set_filename(GTK_PICTURE(cell->picture),
+                                             cache);
+                    gtk_widget_set_visible(cell->placeholder, FALSE);
+                    g_free(cache);
+                }
+            }
+            /* One-shot: on a later bind the cache hit path takes over. */
+            g_hash_table_remove(a->browser_pending_thumbs, path);
+        }
+    }
+    g_free(path);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_thumb_generated(const char *preset_path, void *user_data)
+{
+    (void)user_data;
+    g_idle_add(thumb_update_idle, g_strdup(preset_path));
 }
 
 static void browser_factory_setup(GtkSignalListItemFactory *factory,
@@ -1347,11 +1782,39 @@ static void browser_factory_setup(GtkSignalListItemFactory *factory,
     (void)factory; (void)user_data;
     gtk_list_item_set_activatable(item, TRUE);
 
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    gtk_widget_set_margin_start(box, 12);
-    gtk_widget_set_margin_end(box, 12);
-    gtk_widget_set_margin_top(box, 6);
-    gtk_widget_set_margin_bottom(box, 6);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+
+    /* Thumbnail tile. The picture is the overlay's *main child*, so it
+     * defines the tile size — overlays do not contribute to allocation,
+     * which is why an earlier version collapsed every cell to the tiny
+     * placeholder icon. Placeholder and heart ride on top as overlays. */
+    GtkWidget *overlay = gtk_overlay_new();
+
+    GtkWidget *picture = gtk_picture_new();
+    gtk_picture_set_content_fit(GTK_PICTURE(picture), GTK_CONTENT_FIT_COVER);
+    gtk_widget_set_size_request(picture, 190, 107); /* 16:9 */
+    gtk_widget_add_css_class(picture, "preset-tile");
+
+    GtkWidget *placeholder =
+        gtk_image_new_from_icon_name("image-x-generic-symbolic");
+    gtk_widget_add_css_class(placeholder, "dim-label");
+    gtk_widget_set_halign(placeholder, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(placeholder, GTK_ALIGN_CENTER);
+
+    GtkWidget *heart = gtk_toggle_button_new();
+    gtk_widget_add_css_class(heart, "preset-heart");
+    gtk_widget_set_halign(heart, GTK_ALIGN_END);
+    gtk_widget_set_valign(heart, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(heart, 6);
+    gtk_widget_set_margin_end(heart, 6);
+
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), picture);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), placeholder);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), heart);
 
     GtkWidget *name = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(name), 0.0);
@@ -1363,11 +1826,21 @@ static void browser_factory_setup(GtkSignalListItemFactory *factory,
     gtk_widget_add_css_class(folder, "dim-label");
     gtk_widget_add_css_class(folder, "caption");
 
+    gtk_box_append(GTK_BOX(box), overlay);
     gtk_box_append(GTK_BOX(box), name);
     gtk_box_append(GTK_BOX(box), folder);
 
+    g_object_set_data(G_OBJECT(item), "box", box);
+    g_object_set_data(G_OBJECT(item), "picture", picture);
+    g_object_set_data(G_OBJECT(item), "placeholder", placeholder);
+    g_object_set_data(G_OBJECT(item), "heart", heart);
     g_object_set_data(G_OBJECT(item), "name-label", name);
     g_object_set_data(G_OBJECT(item), "folder-label", folder);
+
+    g_object_set_data(G_OBJECT(item), "heart-handler",
+                      GUINT_TO_POINTER(g_signal_connect(
+                          heart, "toggled",
+                          G_CALLBACK(on_tile_heart_toggled), NULL)));
 
     gtk_list_item_set_child(item, box);
 }
@@ -1376,15 +1849,71 @@ static void browser_factory_bind(GtkSignalListItemFactory *factory,
                                  GtkListItem *item, gpointer user_data)
 {
     (void)factory; (void)user_data;
+    app *a = g_app;
     GObject *preset_obj = gtk_list_item_get_item(item);
-    if (!preset_obj)
+    if (!a || !preset_obj)
         return;
 
     const char *path = g_object_get_data(preset_obj, "path");
+    GtkWidget *picture = g_object_get_data(G_OBJECT(item), "picture");
+    GtkWidget *placeholder = g_object_get_data(G_OBJECT(item), "placeholder");
+    GtkWidget *heart = g_object_get_data(G_OBJECT(item), "heart");
     GtkWidget *name_label = g_object_get_data(G_OBJECT(item), "name-label");
     GtkWidget *folder_label = g_object_get_data(G_OBJECT(item), "folder-label");
-    if (!path || !name_label || !folder_label)
+    if (!path || !picture || !heart || !name_label || !folder_label)
         return;
+
+    /* Thumbnail: cached image if present, otherwise queue generation and
+     * show the placeholder. The placeholder sits over the picture, so it
+     * must be hidden once a real thumbnail lands. */
+    if (a->thumbs) {
+        char *cache = thumb_gen_cache_path(a->thumbs, path);
+        if (cache) {
+            gtk_picture_set_filename(GTK_PICTURE(picture), cache);
+            gtk_widget_set_visible(placeholder, FALSE);
+            g_free(cache);
+        } else {
+            gtk_picture_set_filename(GTK_PICTURE(picture), NULL);
+            gtk_widget_set_visible(placeholder, TRUE);
+            thumb_gen_request(a->thumbs, path);
+
+            /* Track the cell so the generation callback can swap the
+             * placeholder for the real image when it lands. */
+            if (!a->browser_pending_thumbs)
+                a->browser_pending_thumbs = g_hash_table_new_full(
+                    g_str_hash, g_str_equal, g_free, g_free);
+            g_object_set_data_full(G_OBJECT(picture), "bound-path",
+                                   g_strdup(path), g_free);
+            thumb_cell *cell = g_new(thumb_cell, 1);
+            cell->picture = picture;
+            cell->placeholder = placeholder;
+            g_hash_table_replace(a->browser_pending_thumbs,
+                                 g_strdup(path), cell);
+        }
+    } else {
+        gtk_picture_set_filename(GTK_PICTURE(picture), NULL);
+        gtk_widget_set_visible(placeholder, TRUE);
+    }
+
+    /* Heart: block the handler while setting state so rebinding a recycled
+     * cell does not look like a user toggle. */
+    guint handler = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(item), "heart-handler"));
+    if (handler)
+        g_signal_handler_block(G_OBJECT(heart), handler);
+
+    bool fav = favourites_contains(a, path);
+    gtk_button_set_icon_name(GTK_BUTTON(heart),
+                             fav ? "heart-filled-symbolic"
+                                 : "heart-outline-symbolic");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(heart), fav);
+    gtk_widget_set_tooltip_text(
+        heart, fav ? "Remove from favourites" : "Add to favourites");
+
+    if (handler)
+        g_signal_handler_unblock(G_OBJECT(heart), handler);
+
+    g_object_set_data(G_OBJECT(heart), "preset-path", (gpointer)path);
 
     /* Name: basename with the extension stripped. */
     const char *base = strrchr(path, '/');
@@ -1402,51 +1931,98 @@ static void browser_factory_bind(GtkSignalListItemFactory *factory,
     gtk_label_set_text(GTK_LABEL(name_label), name);
     gtk_label_set_text(GTK_LABEL(folder_label), folder);
 
+    GtkWidget *box = g_object_get_data(G_OBJECT(item), "box");
+    if (box)
+        gtk_widget_set_tooltip_text(box, path);
+
     g_free(name);
     g_free(folder);
 }
 
-static void on_browser_search_changed(GtkSearchEntry *entry, gpointer user_data)
-{
-    GtkListView *list = GTK_LIST_VIEW(user_data);
-    const char *query = gtk_editable_get_text(GTK_EDITABLE(entry));
-
-    GtkSelectionModel *sel = build_preset_selection(query);
-    gtk_list_view_set_model(list, sel);
-    g_object_unref(sel);
-}
-
-static void on_browser_activate(GtkListView *list, guint position, gpointer user_data)
+static void on_browser_activate(GtkListView *list, guint position,
+                                gpointer user_data)
 {
     AdwDialog *dialog = ADW_DIALOG(user_data);
 
     GtkSelectionModel *model = gtk_list_view_get_model(list);
-    GObject *obj = g_list_model_get_object(G_LIST_MODEL(model), position); /* new ref */
+    GObject *obj = g_list_model_get_object(G_LIST_MODEL(model), position);
     if (obj) {
         const char *path = g_object_get_data(obj, "path");
-        if (path && g_app)
+        if (path && g_app) {
+            /* Keep the playlist cursor in sync *now*, not when the render
+             * callback applies the change: the header heart button and the
+             * `s` key read playlist.current, and a stale cursor would make
+             * them act on the previous preset. */
+            preset_playlist_set(&g_app->playlist, path);
             schedule_preset_change(g_app, path);
+        }
         g_object_unref(obj);
     }
 
     adw_dialog_close(dialog);
 }
 
+static void on_browser_closed(GtkWidget *dialog, gpointer user_data)
+{
+    (void)dialog;
+    app *a = user_data;
+    a->browser_view = NULL;
+    a->browser_search = NULL;
+    a->browser_filter = NULL;
+    a->browser_scroller = NULL;
+    if (a->browser_pending_thumbs) {
+        g_hash_table_destroy(a->browser_pending_thumbs);
+        a->browser_pending_thumbs = NULL;
+    }
+}
+
+static void on_browser_search_changed(GtkSearchEntry *entry, gpointer user_data)
+{
+    (void)entry;
+    refresh_browser_model((app *)user_data, true);
+}
+
+static void on_browser_filter_toggled(GtkToggleButton *button,
+                                      gpointer user_data)
+{
+    (void)button;
+    refresh_browser_model((app *)user_data, true);
+}
+
+static void on_browser_clicked(GtkButton *button, gpointer user_data)
+{
+    (void)button;
+    show_preset_browser((app *)user_data);
+}
+
 static void show_preset_browser(app *a)
 {
     AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
     adw_dialog_set_title(dialog, "Presets");
-    adw_dialog_set_content_width(dialog, 480);
+    adw_dialog_set_content_width(dialog, 780);
     adw_dialog_set_content_height(dialog, 640);
     adw_dialog_set_follows_content_size(dialog, FALSE);
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
+    /* Toolbar: search + favourites filter. */
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(toolbar, 16);
+    gtk_widget_set_margin_end(toolbar, 16);
+    gtk_widget_set_margin_top(toolbar, 16);
+    gtk_widget_set_margin_bottom(toolbar, 16);
+
     GtkWidget *search = gtk_search_entry_new();
-    gtk_widget_set_margin_start(search, 12);
-    gtk_widget_set_margin_end(search, 12);
-    gtk_widget_set_margin_top(search, 12);
-    gtk_widget_set_margin_bottom(search, 12);
+    gtk_widget_set_hexpand(search, TRUE);
+
+    GtkWidget *filter = gtk_toggle_button_new();
+    gtk_button_set_icon_name(GTK_BUTTON(filter), "heart-outline-symbolic");
+    gtk_widget_set_tooltip_text(filter, "Show favourites only");
+    gtk_widget_add_css_class(filter, "pill");
+
+    gtk_box_append(GTK_BOX(toolbar), search);
+    gtk_box_append(GTK_BOX(toolbar), filter);
+    gtk_box_append(GTK_BOX(box), toolbar);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
@@ -1458,32 +2034,33 @@ static void show_preset_browser(app *a)
     g_signal_connect(factory, "setup", G_CALLBACK(browser_factory_setup), NULL);
     g_signal_connect(factory, "bind", G_CALLBACK(browser_factory_bind), NULL);
 
-    GtkSelectionModel *sel = build_preset_selection("");
-    /* gtk_list_view_new() takes ownership of both the model and the factory
+    GtkSelectionModel *sel = build_preset_selection("", false);
+    /* gtk_grid_view_new() takes ownership of both the model and the factory
      * (transfer full), so neither is unreffed here. */
-    GtkListView *list = GTK_LIST_VIEW(gtk_list_view_new(sel, GTK_LIST_ITEM_FACTORY(factory)));
+    GtkWidget *grid = gtk_grid_view_new(sel, GTK_LIST_ITEM_FACTORY(factory));
+    gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(grid), FALSE);
+    gtk_widget_set_vexpand(grid, TRUE);
+    gtk_widget_set_hexpand(grid, TRUE);
 
-    gtk_list_view_set_single_click_activate(list, FALSE);
-    gtk_widget_set_vexpand(GTK_WIDGET(list), TRUE);
-    gtk_widget_set_hexpand(GTK_WIDGET(list), TRUE);
-
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), GTK_WIDGET(list));
-
-    gtk_box_append(GTK_BOX(box), search);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), grid);
     gtk_box_append(GTK_BOX(box), scroller);
 
     adw_dialog_set_child(dialog, box);
 
-    g_signal_connect(search, "search-changed", G_CALLBACK(on_browser_search_changed), list);
-    g_signal_connect(list, "activate", G_CALLBACK(on_browser_activate), dialog);
+    /* Track the open browser so favourites toggles can refresh the grid. */
+    a->browser_view = grid;
+    a->browser_search = search;
+    a->browser_filter = filter;
+    a->browser_scroller = scroller;
+
+    g_signal_connect(search, "search-changed",
+                     G_CALLBACK(on_browser_search_changed), a);
+    g_signal_connect(filter, "toggled",
+                     G_CALLBACK(on_browser_filter_toggled), a);
+    g_signal_connect(grid, "activate", G_CALLBACK(on_browser_activate), dialog);
+    g_signal_connect(dialog, "closed", G_CALLBACK(on_browser_closed), a);
 
     adw_dialog_present(dialog, GTK_WIDGET(a->window));
-}
-
-static void on_browser_clicked(GtkButton *button, gpointer user_data)
-{
-    (void)button;
-    show_preset_browser((app *)user_data);
 }
 
 static void on_action_preferences(GSimpleAction *action, GVariant *param,
@@ -1518,11 +2095,31 @@ static void on_action_quit(GSimpleAction *action, GVariant *param,
         gtk_window_close(GTK_WINDOW(g_app->window));
 }
 
+static void on_favourites_mode_changed(GSimpleAction *action, GVariant *value,
+                                       gpointer user_data)
+{
+    (void)user_data;
+    app *a = g_app;
+    if (!a)
+        return;
+
+    bool on = g_variant_get_boolean(value);
+    a->favourites_mode = on;
+    g_simple_action_set_state(action, value);
+
+    if (a->title_heart)
+        gtk_widget_set_visible(a->title_heart, on);
+
+    log_info("favourites mode: %s", on ? "on" : "off");
+}
+
 static const GActionEntry win_actions[] = {
     { .name = "preferences", .activate = on_action_preferences },
     { .name = "shortcuts", .activate = on_action_shortcuts },
     { .name = "about", .activate = on_action_about },
     { .name = "quit", .activate = on_action_quit },
+    { .name = "favourites-mode", .change_state = on_favourites_mode_changed,
+      .parameter_type = "b", .state = "false" },
 };
 
 /* ------------------------------------------------------------------------ */
@@ -1534,7 +2131,22 @@ static void load_css(app *a)
     GtkCssProvider *css = gtk_css_provider_new();
     static const char css_text[] =
         ".main-window { background-color: transparent; }\n"
-        ".main-window .milkdrop-header { background-color: transparent; background-image: none; box-shadow: none; }\n";
+        ".main-window .milkdrop-header { background-color: transparent; background-image: none; box-shadow: none; }\n"
+        /* Preset browser tiles: rounded image, and a scrim-backed heart so
+         * it stays readable over any thumbnail. */
+        ".preset-tile { border-radius: 12px; }\n"
+        ".preset-heart {\n"
+        "    background-color: rgba(0, 0, 0, 0.5);\n"
+        "    color: #ffffff;\n"
+        "    border-radius: 999px;\n"
+        "    padding: 7px;\n"
+        "    min-width: 14px;\n"
+        "    min-height: 14px;\n"
+        "    border: none;\n"
+        "    box-shadow: none;\n"
+        "}\n"
+        ".preset-heart:hover { background-color: rgba(0, 0, 0, 0.7); }\n"
+        ".preset-heart:checked { background-color: rgba(0, 0, 0, 0.65); }\n";
 
     gtk_css_provider_load_from_string(css, css_text);
 
@@ -1555,6 +2167,8 @@ static GtkWidget *build_menu_button(app *a)
     g_menu_append(menu, "Keyboard Shortcuts", "win.shortcuts");
     g_menu_append(menu, "About " APP_NAME, "win.about");
     g_menu_append(menu, "Quit", "win.quit");
+    /* Stateful boolean action: GMenu renders the checkmark itself. */
+    g_menu_append(menu, "Play favourites only", "win.favourites-mode");
 
     GtkWidget *button = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "open-menu-symbolic");
@@ -1605,13 +2219,32 @@ static void build_ui(app *a)
     a->title_label = gtk_label_new("");
     gtk_label_set_ellipsize(GTK_LABEL(a->title_label), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(a->title_label, GTK_ALIGN_CENTER);
-    adw_header_bar_set_title_widget(ADW_HEADER_BAR(a->headerbar), a->title_label);
+
+    /* Title with a heart indicator while favourites mode is on. */
+    GtkWidget *title_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(title_box, GTK_ALIGN_CENTER);
+    a->title_heart = gtk_image_new_from_icon_name("heart-filled-symbolic");
+    gtk_widget_set_visible(a->title_heart, FALSE);
+    gtk_widget_set_tooltip_text(a->title_heart,
+                                "Playing favourites only");
+    gtk_box_append(GTK_BOX(title_box), a->title_label);
+    gtk_box_append(GTK_BOX(title_box), a->title_heart);
+    adw_header_bar_set_title_widget(ADW_HEADER_BAR(a->headerbar), title_box);
 
     GtkWidget *browser_button = gtk_button_new_from_icon_name("view-list-symbolic");
     gtk_widget_set_tooltip_text(browser_button, "Preset Browser");
     gtk_widget_add_css_class(browser_button, "flat");
     g_signal_connect(browser_button, "clicked", G_CALLBACK(on_browser_clicked), a);
     adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), browser_button);
+
+    /* Favourite the currently playing preset; icon synced by
+     * update_favourite_button(). */
+    a->favourite_button = gtk_button_new_from_icon_name("heart-outline-symbolic");
+    gtk_widget_set_tooltip_text(a->favourite_button, "Add to favourites (s)");
+    gtk_widget_add_css_class(a->favourite_button, "flat");
+    g_signal_connect(a->favourite_button, "clicked",
+                     G_CALLBACK(on_favourite_button_clicked), a);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(a->headerbar), a->favourite_button);
 
     adw_header_bar_pack_end(ADW_HEADER_BAR(a->headerbar), build_menu_button(a));
 
@@ -1662,7 +2295,49 @@ static void on_activate(GApplication *application, gpointer user_data)
     app *a = g_app;
     a->gtk_app = ADW_APPLICATION(application);
 
+    /* Single-instance: a second launch lands here with the UI already
+     * built. Rebuilding would stack a second window, tick source, and
+     * capture stream on the same app struct — just refocus the window. */
+    if (a->window) {
+        gtk_window_present(GTK_WINDOW(a->window));
+        return;
+    }
+
     build_ui(a);
+
+    /* Expose the embedded heart icons to this display's icon theme. */
+    GdkDisplay *icon_display = gdk_display_get_default();
+    if (icon_display) {
+        GtkIconTheme *icon_theme =
+            gtk_icon_theme_get_for_display(icon_display);
+        gtk_icon_theme_add_resource_path(icon_theme,
+                                         "/dev/bennypowers/Milkdrop/icons");
+    }
+
+    favourites_load(a);
+
+    /* Thumbnail texture search paths: expanded and validated once, kept
+     * for the process lifetime (thumb_gen borrows them). */
+    {
+        GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+        for (size_t i = 0; i < a->config.texture_dirs.count; i++) {
+            char *exp = expand_tilde(a->config.texture_dirs.items[i]);
+            if (exp && is_directory(exp))
+                g_ptr_array_add(dirs, exp);
+            else
+                free(exp);
+        }
+        size_t n = dirs->len;
+        const char **arr = g_new(const char *, n + 1);
+        for (size_t i = 0; i < n; i++)
+            arr[i] = g_ptr_array_index(dirs, i);
+        arr[n] = NULL;
+        g_ptr_array_free(dirs, FALSE); /* strings transferred to arr */
+        a->thumb_tex_paths = arr;
+        a->thumbs = thumb_gen_new(arr);
+        if (a->thumbs)
+            thumb_gen_set_callback(a->thumbs, on_thumb_generated, NULL);
+    }
 
     a->autohide = a->config.autohide;
     a->header_visible = true;
@@ -1675,6 +2350,16 @@ static void on_activate(GApplication *application, gpointer user_data)
     a->sample = getenv("MILKDROP_SAMPLE") != NULL;
     if (a->sample)
         log_info("sample mode: logging frame brightness every 0.5s");
+
+    /* Preset thumbnail diagnostics (MILKDROP_THUMB_TEST=1): request the
+     * first few playlist presets for generation. */
+    /* TEMP TEST HOOK */
+    if (getenv("MILKDROP_THUMB_TEST")) {
+        size_t n = a->playlist.paths.count < 5 ? a->playlist.paths.count : 5;
+        for (size_t i = 0; i < n; i++)
+            thumb_gen_request(a->thumbs, a->playlist.paths.items[i]);
+        log_info("thumb-test: requested %zu", n);
+    }
 
     /* Audio. */
     if (!audio_capture_start(&a->audio,
@@ -1726,6 +2411,7 @@ static void print_usage(const char *argv0)
             "\n"
             "Keys (when running):\n"
             "  n / p / r             Next / previous / random preset\n"
+            "  s                     Favourite the current preset\n"
             "  f                     Toggle fullscreen\n"
             "  Up / Down             Beat sensitivity\n"
             "  Left / Right          Mesh (warp grid) size\n"
@@ -1771,6 +2457,11 @@ int main(int argc, char **argv)
 
     /* PipeWire must be initialized before any of its API is used. */
     pw_init(&argc, &argv);
+
+    /* Embedded icons (hearts): register the gresource; the display's icon
+     * theme picks the resource path up in on_activate. */
+    extern GResource *milkdrop_get_resource(void);
+    g_resources_register(milkdrop_get_resource());
 
     /* Config. */
     char default_config[512];
@@ -1837,8 +2528,11 @@ int main(int argc, char **argv)
     }
     audio_capture_stop(&a->audio);
 
+    thumb_gen_free(a->thumbs);
+    g_free((void *)a->thumb_tex_paths);
     free(a->pending_preset);
     preset_playlist_free(&a->playlist);
+    str_list_free(&a->favourites);
     str_list_free(&a->config.preset_dirs);
     str_list_free(&a->config.texture_dirs);
 
