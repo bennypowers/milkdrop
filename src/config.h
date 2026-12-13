@@ -22,7 +22,9 @@ typedef struct {
     scaling_mode scaling;
     int mesh_size;          /* 0 == projectM default. */
     float beat_sensitivity; /* Passed to projectm_set_beat_sensitivity. */
-    double preset_duration; /* Auto-advance interval in seconds; 0 disables. */
+    double preset_duration; /* Auto-advance interval in seconds; only
+                               meaningful when auto_advance is on. */
+    bool auto_advance;      /* Switch presets on a timer; opt-in. */
     char sink_override[128];/* PipeWire node name prefix, "" for default. */
     bool fullscreen;        /* Start fullscreen. */
     bool autohide;          /* Auto-hide the header bar when idle. */

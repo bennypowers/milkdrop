@@ -1182,8 +1182,15 @@ static const char *pick_random(app *a)
  * request goes nowhere and the visualizer sits on one preset forever. */
 static void on_preset_switch_requested(bool is_hard_cut, void *user_data)
 {
-    (void)is_hard_cut;
     app *a = user_data;
+
+    /* Auto-advance is opt-in; hard cuts have their own setting and are
+     * already gated inside projectM. */
+    if (!is_hard_cut && !a->config.auto_advance) {
+        log_debug("auto-advance off; ignoring timer switch");
+        return;
+    }
+
     const char *path = pick_next(a);
     if (path)
         schedule_preset_change(a, path);
@@ -1345,6 +1352,12 @@ static bool app_init_gl(app *a)
 
     if (a->config.preset_duration > 0.0)
         projectm_set_preset_duration(a->projectm, a->config.preset_duration);
+    else
+        /* Always state an interval: projectM's built-in default is 30s and
+         * a zero duration makes its progress clock fire switch requests
+         * every frame. Auto-advance being off is gated in the switch
+         * callback, not here. */
+        projectm_set_preset_duration(a->projectm, 300.0);
 
     projectm_set_hard_cut_enabled(a->projectm, a->config.hard_cuts);
     projectm_set_hard_cut_duration(a->projectm, a->config.hard_cut_duration);
@@ -1715,6 +1728,28 @@ static void on_resume_last_toggled(GObject *row, GParamSpec *pspec, gpointer use
                      a->config.resume_last ? "true" : "false");
 }
 
+static void on_auto_advance_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    (void)pspec;
+    app *a = user_data;
+    a->config.auto_advance = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+    config_set_value(a->config_path, "auto_advance",
+                     a->config.auto_advance ? "true" : "false");
+}
+
+static void on_advance_interval_value_changed(GtkSpinButton *spin,
+                                              gpointer user_data)
+{
+    app *a = user_data;
+    int v = (int)gtk_spin_button_get_value(spin);
+    a->config.preset_duration = v;
+    if (a->projectm)
+        projectm_set_preset_duration(a->projectm, (double)v);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", v);
+    config_set_value(a->config_path, "preset_duration", buf);
+}
+
 static void on_mouse_events_toggled(GObject *row, GParamSpec *pspec, gpointer user_data)
 {
     (void)pspec;
@@ -1879,7 +1914,8 @@ static void on_easter_egg_value_changed(GtkSpinButton *spin, gpointer user_data)
 /* ------------------------------------------------------------------------ */
 
 /* Switch row: sets `active` before connecting, so building the dialog never
- * fires the toggle callback. */
+ * fires the toggle callback. `group` is a preferences group or an expander
+ * row (both hold rows). */
 static GtkWidget *add_switch_row(GtkWidget *group, const char *title,
                                  const char *subtitle, bool active,
                                  GCallback on_toggled, gpointer user_data)
@@ -1890,7 +1926,10 @@ static GtkWidget *add_switch_row(GtkWidget *group, const char *title,
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
     adw_switch_row_set_active(ADW_SWITCH_ROW(row), active);
     g_signal_connect(row, "notify::active", on_toggled, user_data);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+    if (ADW_IS_EXPANDER_ROW(group))
+        adw_expander_row_add_row(ADW_EXPANDER_ROW(group), row);
+    else
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
     return row;
 }
 
@@ -1911,7 +1950,10 @@ static GtkWidget *add_number_row(GtkWidget *group, const char *title,
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
     gtk_widget_set_valign(spin, GTK_ALIGN_CENTER);
     adw_action_row_add_suffix(ADW_ACTION_ROW(row), spin);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+    if (ADW_IS_EXPANDER_ROW(group))
+        adw_expander_row_add_row(ADW_EXPANDER_ROW(group), row);
+    else
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
 
     g_signal_connect(spin, "value-changed", on_value, user_data);
     return spin;
@@ -1982,6 +2024,20 @@ static void show_preferences(app *a)
     add_switch_row(playback, "Lock current preset",
                    "Hold the current preset; disables auto-advance",
                    locked, G_CALLBACK(on_preset_lock_toggled), a);
+    add_switch_row(playback, "Auto-advance presets",
+                   "Switch presets on a timer", a->config.auto_advance,
+                   G_CALLBACK(on_auto_advance_toggled), a);
+
+    GtkWidget *advance_timing = adw_expander_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(advance_timing),
+                                  "Auto-advance timing");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(advance_timing),
+                                "Seconds between switches");
+    add_number_row(advance_timing, "Interval", NULL,
+                   15, 3600, 5, 0,
+                   a->config.preset_duration > 0 ? a->config.preset_duration : 300.0,
+                   G_CALLBACK(on_advance_interval_value_changed), a);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(playback), advance_timing);
 
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(playback));
@@ -2104,6 +2160,9 @@ static void show_about(app *a)
     adw_about_dialog_set_comments(dlg,
         "A standalone MilkDrop-compatible music visualizer for Wayland, "
         "powered by projectM.");
+    /* Credit the engine we render with. */
+    adw_about_dialog_add_legal_section(dlg, "projectM (visualizer engine)",
+                                       NULL, GTK_LICENSE_LGPL_2_1, NULL);
     adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(a->window));
 }
 

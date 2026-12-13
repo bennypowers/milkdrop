@@ -17,7 +17,8 @@ void config_set_defaults(milkdrop_config *cfg)
     cfg->scaling = SCALING_FIT;
     cfg->mesh_size = 0;
     cfg->beat_sensitivity = 1.0f;
-    cfg->preset_duration = 0.0;
+    cfg->preset_duration = 300.0;
+    cfg->auto_advance = false;
     cfg->sink_override[0] = '\0';
     cfg->fullscreen = false;
     cfg->autohide = true;
@@ -115,6 +116,8 @@ static void apply_line(milkdrop_config *cfg, char *line)
         cfg->preset_duration = atof(value);
         if (cfg->preset_duration < 0.0)
             cfg->preset_duration = 0.0;
+    } else if (strcmp(key, "auto_advance") == 0) {
+        cfg->auto_advance = parse_bool(value);
     } else if (strcmp(key, "sink") == 0) {
         snprintf(cfg->sink_override, sizeof(cfg->sink_override), "%s", value);
     } else if (strcmp(key, "fullscreen") == 0) {

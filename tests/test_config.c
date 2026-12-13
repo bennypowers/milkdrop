@@ -48,7 +48,8 @@ static void test_defaults(void)
     CHECK(cfg.scaling == SCALING_FIT);
     CHECK(cfg.mesh_size == 0);
     CHECK(cfg.beat_sensitivity == 1.0f);
-    CHECK(cfg.preset_duration == 0.0);
+    CHECK(cfg.preset_duration == 300.0);
+    CHECK(!cfg.auto_advance);
     CHECK(!cfg.fullscreen);
     CHECK(cfg.autohide);
     CHECK(cfg.resume_last);
@@ -81,6 +82,7 @@ static void test_parse(void)
                  "mesh_size=64\n"
                  "beat_sensitivity=2.5\n"
                  "preset_duration=7\n"
+                 "auto_advance=on\n"
                  "sink=alsa_output\n"
                  "fullscreen=yes\n"
                  "autohide=off\n"
@@ -107,6 +109,7 @@ static void test_parse(void)
     CHECK(cfg.mesh_size == 64);
     CHECK(cfg.beat_sensitivity == 2.5f);
     CHECK(cfg.preset_duration == 7.0);
+    CHECK(cfg.auto_advance);
     CHECK_STR_EQ(cfg.sink_override, "alsa_output");
     CHECK(cfg.fullscreen);
     CHECK(!cfg.autohide);
